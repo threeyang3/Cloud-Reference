@@ -29,3 +29,20 @@ test('many unrelated files are capped without materializing an unbounded directo
   const {storage}=await fixture(t);await storage.guard(true);await Promise.all(Array.from({length:257},(_,i)=>fs.writeFile(path.join(storage.directory,'conflict-'+i),'')));
   await assert.rejects(storage.list(),e=>e.code==='storage');
 });
+
+test('account scans isolate mismatched identities and count malformed records per scan', async t => {
+  const {storage} = await fixture(t);
+  const {Credentials} = require('../src/auth.cjs');
+  const credentials = new Credentials(storage, new Map([['fixture', {}]]));
+  const identity = {accountId: '123', label: 'Available'};
+  const pair = {accessToken: 'fixture-access', refreshToken: 'fixture-refresh', expiresAt: null};
+  const healthy = await credentials.install(identity, pair, 'fixture', true);
+  await storage.write('456', {...healthy, accountId: '789', label: 'Wrong filename'});
+  await storage.write('789', {...healthy, accountId: '789', refreshToken: ''});
+  await fs.writeFile(storage.file('987'), 'null');
+  await fs.writeFile(storage.file('876'), '{');
+  const [accounts, details] = await Promise.all([credentials.accounts(), credentials.accountDetails()]);
+  assert.deepEqual(accounts, [identity]);
+  assert.deepEqual(details, [{...identity, persistent: true, status: 'connected'}]);
+  assert.equal(storage.invalidCount, 4);
+});

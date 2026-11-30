@@ -135,17 +135,38 @@ class Picker extends TrackedModal {
     if (this.folder) {
       this.folder = reference(this.folder);
       if (!accounts.some(a => a.accountId === this.folder.accountId)) fail('unauthorized', '此引用所属账号尚未连接。');
-    } else this.folder = rootOf(accounts[0].accountId);
+    } else {
+      const preferred = accounts.find(account => account.accountId === this.plugin.settings?.defaultAccountId);
+      this.folder = rootOf((preferred || accounts[0]).accountId);
+    }
     this.account.value = this.folder.accountId;
     this.account.addEventListener('change', () => { this.stack = []; this.folder = rootOf(this.account.value); this.query.value = ''; this.lastPage = null; void this.reload(0); });
-    this.back = button(toolbar, '返回', () => { const previous = this.stack.pop(); if (previous) { this.folder = previous; this.query.value = ''; this.lastPage = null; return this.reload(0); } });
-    this.path = el(c, 'div', '', {class: 'cr-path'});
-    this.query = input(c, '搜索当前目录及子目录'); this.query.placeholder = '输入关键词，留空浏览目录'; this.query.maxLength = 60;
-    this.query.addEventListener('input', () => {
-      this.stopRequest(); this.generation++; this.invalidateSelection(); this.lastPage = null;
-      this.status.textContent = '等待输入完成…'; clearTimeout(this.timer); this.timer = setTimeout(() => this.reload(0), 400);
+    this.back = button(toolbar, '返回', () => {
+      const previous = this.stack.pop();
+      if (!previous) return;
+      this.folder = previous.folder;
+      this.query.value = previous.query;
+      this.lastPage = null;
+      return this.reload(previous.offset);
     });
+    this.path = el(c, 'div', '', {class: 'cr-path'});
+    this.query = input(c, '搜索当前目录及子目录'); this.query.maxLength = 60;
+    const manualSearch = this.plugin.settings?.searchMode === 'enter';
+    this.query.placeholder = manualSearch ? '输入关键词后按 Enter 搜索' : '输入关键词，留空浏览目录';
+    const queryChanged = () => {
+      clearTimeout(this.timer);
+      this.stopRequest(); this.generation++; this.invalidateSelection(); this.lastPage = null;
+      this.list.setAttribute('aria-busy', 'false');
+      if (this.composing) { this.status.textContent = '等待输入完成…'; return; }
+      if (manualSearch && this.query.value.trim()) { this.status.textContent = '按 Enter 搜索当前目录及子目录。'; return; }
+      this.status.textContent = '等待输入完成…';
+      this.timer = setTimeout(() => this.reload(0), 400);
+    };
+    this.query.addEventListener('compositionstart', () => { this.composing = true; queryChanged(); });
+    this.query.addEventListener('compositionend', () => { this.composing = false; queryChanged(); });
+    this.query.addEventListener('input', queryChanged);
     this.query.addEventListener('keydown', e => {
+      if (e.isComposing || this.composing || e.keyCode === 229) return;
       if (e.key === 'Enter') { e.preventDefault(); clearTimeout(this.timer); void this.reload(0); }
       if (e.key === 'ArrowDown' && this.rowButtons?.length) { e.preventDefault(); this.rowButtons[0].focus(); }
     });
@@ -165,7 +186,8 @@ class Picker extends TrackedModal {
       if (!this.loading && this.verifiedFolder) return this.intent === 'browse' ? this.plugin.copy(markdownOf(this.verifiedFolder)) : this.finish(this.verifiedFolder);
     });
     button(footer, '刷新', () => { this.lastPage = null; return this.reload(0); });
-    await this.reload(0); if (!this.life.signal.aborted) this.query.focus();
+    this.query.focus();
+    await this.reload(0);
   }
   invalidateSelection() {
     this.items = []; this.nextOffset = null; this.selected = null; this.verifiedFolder = null; this.rowButtons = [];
@@ -203,7 +225,8 @@ class Picker extends TrackedModal {
   enter(item) {
     if (this.loading || this.life.signal.aborted) return;
     if (this.stack.length >= 64) this.stack.shift();
-    this.stack.push(this.folder); this.folder = reference(item); this.query.value = ''; this.lastPage = null; return this.reload(0);
+    this.stack.push({folder: this.folder, offset: this.pageOffset, query: this.query.value.trim()});
+    this.folder = reference(item); this.query.value = ''; this.lastPage = null; return this.reload(0);
   }
   acceptSelected() {
     if (!this.selected || this.loading) return;
@@ -218,24 +241,28 @@ class Picker extends TrackedModal {
     if (!Number.isFinite(min) || min < 0 || Number.isNaN(max) || max < min) { el(this.list, 'p', '请检查大小范围。'); return; }
     const rows = this.items.filter(x => (kind === 'all' || classify(x) === kind) &&
       (min === 0 && max === Infinity || Number.isFinite(x.size) && x.size >= min && x.size <= max));
-    const generation = this.generation;
+    const buttons = this.rowButtons;
+    const active = () => !this.loading && !this.life.signal.aborted && this.rowButtons === buttons;
+    let selectedButton;
     for (const item of rows) {
       const row = el(this.list, 'div', undefined, {class: 'cr-row', role: 'listitem'});
       const pick = button(row, `${item.kind === 'folder' ? '目录' : '文件'} · ${item.name}`, () => {
-        if (this.loading || this.life.signal.aborted || generation !== this.generation) return;
+        if (!active()) return;
         this.selected = reference(item);
-        for (const b of this.rowButtons) b.setAttribute('aria-pressed', 'false');
+        selectedButton?.setAttribute('aria-pressed', 'false');
+        selectedButton = pick;
         pick.setAttribute('aria-pressed', 'true'); this.choose.disabled = false;
       });
       pick.setAttribute('aria-pressed', 'false'); this.rowButtons.push(pick);
+      const index = buttons.length - 1;
       pick.addEventListener('keydown', e => {
-        const index = this.rowButtons.indexOf(pick);
+        if (!active()) return;
         if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); this.rowButtons[Math.max(0, Math.min(this.rowButtons.length - 1, index + (e.key === 'ArrowDown' ? 1 : -1)))]?.focus(); }
-        if (e.key === 'Enter' && !this.loading && generation === this.generation) { e.preventDefault(); this.selected = reference(item); this.acceptSelected(); }
+        if (e.key === 'Enter') { e.preventDefault(); this.selected = reference(item); this.acceptSelected(); }
       });
       el(row, 'small', item.path, {class: 'cr-path'});
-      if (item.kind === 'folder') button(row, '进入', () => generation === this.generation && this.enter(item));
-      row.addEventListener('contextmenu', e => { e.preventDefault(); if (!this.loading && generation === this.generation) this.plugin.menu(item, e); });
+      if (item.kind === 'folder') button(row, '进入', () => active() && this.enter(item));
+      row.addEventListener('contextmenu', e => { if (active()) { e.preventDefault(); this.plugin.menu(item, e); } });
     }
     if (!rows.length) el(this.list, 'p', '当前页没有匹配条目。');
   }
@@ -257,7 +284,7 @@ function settingsSection(parent, title, description) {
   const head = el(section, 'div', undefined, {class: 'cr-settings-section-head'});
   const intro = el(head, 'div');
   el(intro, 'h3', title);
-  el(intro, 'p', description);
+  if (description) el(intro, 'p', description);
   return {section, head};
 }
 
@@ -275,25 +302,33 @@ class SettingsTab extends PluginSettingTab {
     super(plugin.app, plugin);
     this.plugin = plugin;
     this.accountLoad = 0;
-    this.saving = false;
   }
 
   display() {
     this.hide();
     this.view = new AbortController();
+    const signal = this.view.signal;
     const c = this.containerEl;
     c.replaceChildren();
+    if (this.pendingSave) {
+      this.whenSaved().then(() => { if (!signal.aborted) this.renderSettings(signal); });
+    } else this.renderSettings(signal);
+  }
+
+  renderSettings(signal) {
+    const c = this.containerEl;
     const root = el(c, 'div', undefined, {class: 'cr-settings'});
     const header = el(root, 'header', undefined, {class: 'cr-settings-header'});
     const icon = el(header, 'span', undefined, {class: 'cr-settings-icon', 'aria-hidden': 'true'});
     setIcon?.(icon, 'cloud');
     const title = el(header, 'div', undefined, {class: 'cr-settings-title'});
     el(title, 'h2', 'Cloud Reference');
-    el(title, 'p', '在 Obsidian 中浏览、搜索和引用百度网盘文件。');
+    el(title, 'p', '百度网盘引用设置');
     el(header, 'span', `v${this.plugin.manifest.version}`, {class: 'cr-settings-version'});
 
-    this.renderAccounts(root, this.view.signal);
-    this.renderReferences(root);
+    this.renderAccounts(root, signal);
+    this.renderBrowsing(root);
+    this.renderOpening(root);
     this.renderDiagnostics(root);
   }
 
@@ -305,6 +340,7 @@ class SettingsTab extends PluginSettingTab {
     const reload = button(actions, '刷新状态', () => load());
     const panel = el(section, 'div', undefined, {class: 'cr-settings-panel'});
     const list = el(panel, 'div', undefined, {class: 'cr-settings-account-list'});
+    const defaults = el(panel, 'div');
     const feedback = settingsFeedback(section);
     const load = async () => {
       if (signal.aborted || this.plugin.closed) return;
@@ -314,10 +350,22 @@ class SettingsTab extends PluginSettingTab {
       showFeedback(feedback, '正在读取账号…');
       try {
         const accounts = await this.plugin.credentials.accountDetails();
+        if (this.pendingSave) await this.whenSaved();
         if (signal.aborted || request !== this.accountLoad) return;
         list.replaceChildren();
         if (!accounts.length) el(list, 'p', '连接账号后，就可以在笔记中插入网盘引用。', {class: 'cr-settings-empty'});
         for (const account of accounts) this.renderAccount(list, account, load, signal);
+        defaults.replaceChildren();
+        const preferred = this.plugin.settings.defaultAccountId;
+        if (accounts.length > 1 || preferred) {
+          const options = [['', '第一个可用账号'], ...accounts.map(a => [a.accountId, a.label + ' · ' + a.accountId])];
+          if (preferred && !accounts.some(a => a.accountId === preferred)) {
+            options.push([preferred, '原账号当前不可用 · ' + preferred, true]);
+          }
+          this.preference(defaults, 'defaultAccountId', '默认浏览账号',
+            '选择后，此库会记录账号编号，凭据沿用原来的保存方式。账号不可用时使用第一个可用账号。',
+            options);
+        }
         const invalid = this.plugin.storage.invalidCount;
         showFeedback(feedback, invalid ? `${invalid} 个凭据文件无法读取。请检查同步冲突，或重新授权对应账号。` : '', invalid ? 'warning' : '');
       } catch (error) {
@@ -333,12 +381,16 @@ class SettingsTab extends PluginSettingTab {
   }
 
   renderAccount(list, account, reload, signal) {
-    const row = el(list, 'div', undefined, {class: 'cr-settings-account'});
+    const row = el(list, 'div', undefined, {
+      class: 'cr-settings-account', role: 'group', 'aria-label': account.label + '，账号 ' + account.accountId
+    });
     const head = el(row, 'div', undefined, {class: 'cr-settings-account-head'});
     el(head, 'strong', account.label, {class: 'cr-settings-account-name'});
     const [label, tone] = ACCOUNT_STATES[account.status];
     const status = el(head, 'span', label, {class: 'cr-settings-status', 'data-tone': tone});
-    el(row, 'p', account.persistent ? '明文保存在此库，可随库同步' : '仅本次会话', {class: 'cr-settings-account-meta'});
+    const meta = el(row, 'p', undefined, {class: 'cr-settings-account-meta'});
+    el(meta, 'span', '账号 ' + account.accountId);
+    el(meta, 'span', account.persistent ? '明文保存在此库，可随库同步' : '仅本次会话');
     const actions = el(row, 'div', undefined, {class: 'cr-settings-actions'});
     button(actions, '浏览网盘', () => this.plugin.browseFolder(rootOf(account.accountId)));
     const verify = button(actions, '验证连接', async () => {
@@ -347,8 +399,8 @@ class SettingsTab extends PluginSettingTab {
       showFeedback(feedback, '正在验证账号和根目录访问…');
       try {
         await this.plugin.operation(signal, active =>
-          this.plugin.credentials.use(account.accountId, async token => {
-            const identity = await this.plugin.provider.verify(token, active);
+          this.plugin.credentials.use(account.accountId, async (token, accountSignal) => {
+            const identity = await this.plugin.provider.verify(token, accountSignal ?? active);
             if (identity.accountId !== account.accountId) fail('identity', '授权账号不匹配，请重新授权。');
           }, active));
         if (signal.aborted) return;
@@ -392,19 +444,75 @@ class SettingsTab extends PluginSettingTab {
     const feedback = settingsFeedback(row);
   }
 
-  async saveSettings(change) {
-    if (this.saving) fail('busy', '设置正在保存，请稍后重试。');
-    this.saving = true;
-    try {
-      const next = {...this.plugin.settings, ...change};
+  saveSettings(change) {
+    const save = (this.pendingSave || Promise.resolve()).then(async () => {
+      if (this.plugin.closed) fail('unloaded', '插件已停用。');
+      const patch = typeof change === 'function' ? change(this.plugin.settings) : change;
+      const next = {...this.plugin.settings, ...patch};
       await this.plugin.saveData(next);
-      Object.assign(this.plugin.settings, change);
-    } finally { this.saving = false; }
+      Object.assign(this.plugin.settings, patch);
+    });
+    // A failed write must still let later independent changes run.
+    const settled = save.catch(() => {});
+    this.pendingSave = settled;
+    settled.then(() => { if (this.pendingSave === settled) this.pendingSave = null; });
+    return save;
   }
 
-  renderReferences(root) {
-    const {section} = settingsSection(root, '引用与打开方式', '在笔记中输入 /网盘 或 /cloud 选取资源，也可以直接复制引用。');
+  async whenSaved() {
+    // Another control may enqueue a change while this view is waiting to render.
+    while (this.pendingSave) await this.pendingSave;
+  }
+
+  preference(panel, key, title, description, options, apply) {
+    const row = el(panel, 'div', undefined, {class: 'cr-settings-preference'});
+    const copy = el(row, 'div');
+    const id = 'cr-pref-' + key;
+    el(copy, 'label', title, {for: id, class: 'cr-settings-pref-name'});
+    el(copy, 'p', description, {id: id + '-help', class: 'cr-settings-pref-help'});
+    const select = el(row, 'select', undefined, {id, class: 'dropdown', 'aria-describedby': id + '-help'});
+    for (const [value, label, disabled] of options) {
+      const option = el(select, 'option', label, {value});
+      option.disabled = Boolean(disabled);
+    }
+    const saved = () => this.plugin.settings[key] ?? options[0][0];
+    select.value = saved();
+    const feedback = settingsFeedback(row);
+    let revision = 0;
+    select.addEventListener('change', async () => {
+      const current = ++revision, value = select.value || null;
+      row.setAttribute('aria-busy', 'true');
+      showFeedback(feedback, '');
+      try {
+        await this.saveSettings({[key]: value});
+        apply?.(value);
+      }
+      catch (error) {
+        if (current === revision) {
+          select.value = saved();
+          showFeedback(feedback, publicError(error), 'error');
+        }
+      } finally { if (current === revision) row.setAttribute('aria-busy', 'false'); }
+    });
+  }
+
+  renderBrowsing(root) {
+    const {section} = settingsSection(root, '浏览与引用', '在笔记中输入 /网盘 或 /cloud 可选取资源。');
     const panel = el(section, 'div', undefined, {class: 'cr-settings-panel'});
+    this.preference(panel, 'searchMode', '搜索时机', '在选择器中搜索当前目录及子目录。按 Enter 可在关键词完整后再发起请求。',
+      [['auto', '停止输入后搜索'], ['enter', '仅按 Enter 时搜索']]);
+    let nameRevision = 0;
+    new Setting(panel).setName('在阅读视图显示最新名称').setDesc('可见链接按需查询网盘。关闭后显示笔记中的名称，手写标题始终保留。')
+      .addToggle(t => t.setValue(this.plugin.settings.dynamicNames).onChange(async value => {
+        const revision = ++nameRevision;
+        try {
+          await this.saveSettings({dynamicNames: value});
+          for (const child of this.plugin.renderChildren || []) child.setDynamicNames?.(value);
+        }
+        catch (error) {
+          if (nameRevision === revision) { t.setValue(this.plugin.settings.dynamicNames); new Notice(publicError(error)); }
+        }
+      }));
     new Setting(panel).setName('选取网盘资源').setDesc('复制所选文件或目录的 Markdown 引用。')
       .addButton(b => b.setButtonText('浏览并复制引用').onClick(async () => {
         try {
@@ -412,19 +520,30 @@ class SettingsTab extends PluginSettingTab {
           if (selected) await this.plugin.copy(markdownOf(selected));
         } catch (error) { new Notice(publicError(error)); }
       }));
-    new Setting(panel).setName('在阅读视图显示最新名称').setDesc('保留手动写的标题和笔记原文。')
-      .addToggle(t => t.setValue(this.plugin.settings.dynamicNames).onChange(async value => {
-        try { await this.saveSettings({dynamicNames: value}); }
-        catch (error) { t.setValue(this.plugin.settings.dynamicNames); new Notice(publicError(error)); }
-      }));
+  }
 
+  renderOpening(root) {
+    const {section} = settingsSection(root, '链接打开方式');
+    const panel = el(section, 'div', undefined, {class: 'cr-settings-panel'});
+    const nativeClient = this.plugin.supportsBaiduClient?.() ?? supportsBaiduClient();
+    const options = (folder, current) => {
+      const system = nativeClient ? '百度网盘客户端' : folder ? '在 Obsidian 浏览' : '网盘网页定位';
+      const choices = [['auto', '跟随平台 · ' + system]];
+      if (nativeClient) choices.push([BAIDU_CLIENT, '百度网盘客户端']);
+      else if (current === BAIDU_CLIENT) choices.push([BAIDU_CLIENT, '客户端偏好 · 本机跟随平台', true]);
+      if (folder) choices.push(['browse', '在 Obsidian 浏览']);
+      choices.push(['web', '百度网盘网页定位']);
+      return choices;
+    };
+    this.preference(panel, 'fileOpenMode', '文件链接', nativeClient
+      ? '客户端会尝试预览支持的文件，其他格式定位到所在目录。请在客户端登录引用所属账号。'
+      : '网页打开文件所在目录。请在浏览器中登录引用所属账号。', options(false, this.plugin.settings.fileOpenMode));
+    this.preference(panel, 'folderOpenMode', '文件夹链接', '选择点击文件夹引用时打开目录的位置。',
+      options(true, this.plugin.settings.folderOpenMode));
     const rules = el(panel, 'div', undefined, {class: 'cr-settings-rule-list'});
     const ruleHead = el(rules, 'div', undefined, {class: 'cr-settings-rule-head'});
-    const nativeClient = supportsBaiduClient();
     el(ruleHead, 'h4', '扩展名规则');
-    el(ruleHead, 'p', nativeClient
-      ? '默认使用百度网盘客户端打开引用。请在客户端登录引用所属账号。客户端可预览常见文件，其他格式会定位到所在目录。'
-      : '文件默认在百度网盘网页定位所在目录。文件夹在 Obsidian 内打开。');
+    el(ruleHead, 'p', '这些格式使用单独的打开方式。右键引用可以临时选择。');
     const rows = el(rules, 'div');
     const form = el(rules, 'form', undefined, {class: 'cr-settings-rule-form'});
     const extension = input(form, '扩展名');
@@ -436,7 +555,9 @@ class SettingsTab extends PluginSettingTab {
     const submit = el(controls, 'button', '添加规则', {class: 'mod-cta', type: 'submit'});
     const cancel = button(controls, '取消编辑', () => edit());
     const feedback = settingsFeedback(rules);
-    let editing;
+    let editing, formRevision = 0;
+    extension.addEventListener('input', () => { formRevision++; });
+    choices.addEventListener('change', () => { formRevision++; });
 
     const openers = () => new Map([
       ...(nativeClient ? [[BAIDU_CLIENT, '百度网盘客户端']] : []),
@@ -444,6 +565,7 @@ class SettingsTab extends PluginSettingTab {
       ...Array.from(this.plugin.service.openers.values(), item => [item.id, item.label || item.id])
     ]);
     const edit = (key, current = nativeClient ? BAIDU_CLIENT : 'web') => {
+      formRevision++;
       editing = key;
       extension.value = key || '';
       extension.readOnly = Boolean(key);
@@ -466,17 +588,23 @@ class SettingsTab extends PluginSettingTab {
         el(row, 'code', '.' + key, {class: 'cr-settings-extension'});
         el(row, 'span', registered.get(value) || `未注册（${value}）`, {class: 'cr-settings-rule-target'});
         const actions = el(row, 'div', undefined, {class: 'cr-settings-actions'});
-        button(actions, '编辑', () => { edit(key, value); choices.focus(); });
-        button(actions, '删除', async () => {
+        const editRule = button(actions, '编辑', () => { edit(key, value); choices.focus(); });
+        editRule.setAttribute('aria-label', '编辑 .' + key + ' 规则');
+        const remove = button(actions, '删除', async () => {
+          remove.disabled = true;
           try {
-            const updated = Object.assign(Object.create(null), this.plugin.settings.openers);
-            delete updated[key];
-            await this.saveSettings({openers: updated});
+            await this.saveSettings(settings => {
+              const openers = Object.assign(Object.create(null), settings.openers);
+              delete openers[key];
+              return {openers};
+            });
             if (editing === key) edit();
             render();
             showFeedback(feedback, '已删除规则。', 'ready');
           } catch (error) { showFeedback(feedback, publicError(error), 'error'); }
+          finally { remove.disabled = false; }
         });
+        remove.setAttribute('aria-label', '删除 .' + key + ' 规则');
       }
     };
     form.addEventListener('submit', async event => {
@@ -486,15 +614,20 @@ class SettingsTab extends PluginSettingTab {
       try {
         const key = extension.value.trim().replace(/^\./, '').toLowerCase();
         if (!/^[a-z0-9]{1,12}$/.test(key)) fail('invalid', '请输入 1 至 12 位英文字母或数字作为扩展名。');
-        if (!openers().has(choices.value)) fail('opener', '请选择可用的打开方式。');
-        const updated = Object.assign(Object.create(null), this.plugin.settings.openers);
-        if (!editing && Object.hasOwn(updated, key)) fail('invalid', '此扩展名已有规则，请在列表中编辑。');
-        if (!editing && Object.keys(updated).length >= 64) fail('limit', '最多保存 64 个扩展名规则。');
-        updated[key] = choices.value;
-        await this.saveSettings({openers: updated});
-        edit();
+        const value = choices.value, adding = !editing, submitted = formRevision;
+        await this.saveSettings(settings => {
+          if (!openers().has(value)) fail('opener', '请选择可用的打开方式。');
+          const updated = Object.assign(Object.create(null), settings.openers);
+          if (adding && Object.hasOwn(updated, key)) fail('invalid', '此扩展名已有规则，请在列表中编辑。');
+          if (!adding && !Object.hasOwn(updated, key)) fail('invalid', '这条规则已删除。');
+          if (adding && Object.keys(updated).length >= 64) fail('limit', '最多保存 64 个扩展名规则。');
+          updated[key] = value;
+          return {openers: updated};
+        });
+        const newerDraft = formRevision !== submitted;
+        if (!newerDraft) edit();
         render();
-        showFeedback(feedback, '已保存规则。', 'ready');
+        showFeedback(feedback, newerDraft ? '已保存 .' + key + ' 规则。' : '已保存规则。', 'ready');
       } catch (error) { showFeedback(feedback, publicError(error), 'error'); }
       finally { submit.disabled = false; }
     });
@@ -503,21 +636,36 @@ class SettingsTab extends PluginSettingTab {
   }
 
   renderDiagnostics(root) {
-    const {section, head} = settingsSection(root, '诊断', '计数为当前会话快照。');
+    const {section} = settingsSection(root, '缓存与性能');
+    this.preference(section, 'metadataCacheMode', '名称与路径缓存',
+      '在内存中复用已查询的名称和路径。打开链接时总会重新核验位置。',
+      [['standard', '保留 2 分钟'], ['short', '保留 30 秒'], ['off', '仅合并进行中的查询']],
+      value => { this.plugin.service.setMetadataCacheMode(value); render(); });
+    const head = el(section, 'div', undefined, {class: 'cr-settings-section-head cr-settings-rule-head'});
+    const intro = el(head, 'div');
+    el(intro, 'h4', '性能诊断');
+    el(intro, 'p', '以下计数来自本次会话。缓存命中表示复用了已有结果，合并查询表示多个调用共用一次查询。');
     const actions = el(head, 'div', undefined, {class: 'cr-settings-actions'});
-    button(actions, '刷新计数', () => render());
+    button(actions, '刷新计数', () => { render(); showFeedback(feedback, '计数已刷新。'); });
+    button(actions, '清空已缓存条目', () => {
+      this.plugin.service.cache.clearStored();
+      render();
+      showFeedback(feedback, '已清空缓存。', 'ready');
+    });
     button(actions, '复制诊断', () => this.plugin.copy(JSON.stringify(this.plugin.diagnostics(), null, 2)));
     const metrics = el(section, 'dl', undefined, {class: 'cr-settings-metrics'});
+    const feedback = settingsFeedback(section);
     const render = () => {
       const {network, metadata, visibleNames} = this.plugin.diagnostics();
       metrics.replaceChildren();
       for (const [label, value] of [
-        ['网盘请求', network.requests], ['正在请求', network.active], ['等待请求', network.queued],
-        ['元数据缓存', metadata.entries], ['名称待更新', visibleNames.queued]
+        ['累计网络请求', network.requests], ['正在请求', network.active], ['等待网络请求', network.queued],
+        ['名称待更新', visibleNames.queued], ['已缓存条目', metadata.entries], ['缓存命中', metadata.hits],
+        ['合并查询', metadata.merged], ['正在查询元数据', metadata.pending]
       ]) {
         const metric = el(metrics, 'div', undefined, {class: 'cr-settings-metric'});
         el(metric, 'dt', label);
-        el(metric, 'dd', String(value));
+        el(metric, 'dd', value == null ? '—' : String(value));
       }
     };
     render();

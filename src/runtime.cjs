@@ -34,12 +34,38 @@ class RequestGate {
   close(){this.closed=true;for(const q of this.queue.splice(0)){q.signal?.removeEventListener('abort',q.abort);q.reject(aborted());}}
 }
 class MetadataCache {
-  constructor({limit=256,ttl=120000,now=Date.now}={}){this.limit=limit;this.ttl=ttl;this.now=now;this.values=new Map();this.pending=new Map();this.closed=false;this.hits=0;this.loads=0;this.merged=0;}
+  constructor({limit=256,ttl=120000,now=Date.now}={}){
+    this.limit=limit;this.ttl=ttl;this.now=now;this.values=new Map();this.pending=new Map();this.closed=false;this.hits=0;this.loads=0;this.merged=0;
+    this.generation=0;this.revision=0;this.sequence=0;
+  }
+  nextSequence() { return ++this.sequence; }
+  store(key, value, sequence) {
+    if (!this.limit || !this.ttl) return;
+    this.values.delete(key);
+    this.values.set(key, {value: {...value}, until: this.now() + this.ttl, sequence});
+    while (this.values.size > this.limit) this.values.delete(this.values.keys().next().value);
+  }
+  // Pages are ordered when requested. ID lookups take precedence until they
+  // finish, then only a page requested afterwards can supersede their result.
+  prime(key, value, sequence = this.nextSequence()) {
+    const previous = this.values.get(key);
+    if (!this.closed && !this.pending.has(key) && (!previous || previous.sequence < sequence)) {
+      this.store(key, value, sequence);
+    }
+  }
+  peek(key) {
+    const cached = this.values.get(key);
+    if (!cached) return;
+    this.values.delete(key);
+    if (cached.until <= this.now()) return;
+    this.hits++;
+    this.values.set(key, cached);
+    return {...cached.value};
+  }
   get(key,loader,signal){
     try{check(signal);if(this.closed)throw aborted();}catch(e){return Promise.reject(e);}
-    const cached=this.values.get(key);
-    if(cached&&cached.until>this.now()){this.hits++;this.values.delete(key);this.values.set(key,cached);return Promise.resolve({...cached.value});}
-    this.values.delete(key);
+    const cached=this.peek(key);
+    if(cached)return Promise.resolve(cached);
     let entry=this.pending.get(key);
     if(!entry){
       if(this.pending.size>=64)return Promise.reject(new CloudError('busy','元数据请求过多，请稍后重试。'));
@@ -47,9 +73,12 @@ class MetadataCache {
       const work=Promise.resolve().then(()=>{check(current.controller.signal);return loader(current.controller.signal);}).then(value=>{
         check(current.controller.signal);if(this.closed)throw aborted();
         if(!this.closed&&this.pending.get(key)===current&&!current.controller.signal.aborted){
-          this.values.set(key,{value:{...value},until:this.now()+this.ttl});
-          while(this.values.size>this.limit)this.values.delete(this.values.keys().next().value);
+          this.store(key,value,this.nextSequence());
         }return value;
+      }).catch(error => {
+        // A file may have disappeared while a directory page was loading.
+        if (this.pending.get(key) === current) this.revision++;
+        throw error;
       });
       // Release subscribers on invalidation/unload even if a custom loader does
       // not honour AbortSignal. Its late completion still cannot fill the cache.
@@ -64,10 +93,11 @@ class MetadataCache {
   }
   // A fresh foreground read bypasses a saved value but joins a live request.
   // Reserve invalidate() for identity/account changes that really cancel work.
-  evict(key){this.values.delete(key);}
-  invalidate(key){this.values.delete(key);const e=this.pending.get(key);if(e){this.pending.delete(key);e.controller.abort();}}
+  evict(key){this.revision++;this.values.delete(key);}
+  invalidate(key){this.evict(key);const e=this.pending.get(key);if(e){this.pending.delete(key);e.controller.abort();}}
+  clearStored(){this.revision++;this.values.clear();}
   diagnostics(){return {entries:this.values.size,pending:this.pending.size,hits:this.hits,loads:this.loads,merged:this.merged};}
-  clear(){this.values.clear();for(const e of this.pending.values())e.controller.abort();this.pending.clear();}
+  clear(){this.generation++;this.values.clear();for(const e of this.pending.values())e.controller.abort();this.pending.clear();}
   close(){this.closed=true;this.clear();}
 }
 /** Low-priority visible-label lookups, separate from user initiated requests. */

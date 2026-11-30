@@ -47,6 +47,7 @@ class Credentials {
   constructor(storage, providers, {makeId = randomUUID, now = Date.now} = {}) {
     this.storage = storage; this.providers = providers; this.makeId = makeId; this.now = now;
     this.sessions = new Map(); this.flights = new Map(); this.mutations = new Set(); this.lifetime = new AbortController();
+    this.activeUses = new Set();
   }
   async load(id) {
     check(this.lifetime.signal); id = decimalId(id);
@@ -72,7 +73,11 @@ class Credentials {
     };
     assertActive();
     if (persistent) await this.storage.write(record.accountId, record, {beforeCommit});
-    else { await beforeCommit(); this.sessions.set(record.accountId, {...record}); }
+    else {
+      await beforeCommit();
+      assertActive();
+      this.sessions.set(record.accountId, {...record});
+    }
   }
   async install(identity, pair, profile, persistent, signal) {
     check(signal); check(this.lifetime.signal);
@@ -81,19 +86,17 @@ class Credentials {
       revision: this.makeId(), ...pairOf(pair)}, identity.accountId);
     if (this.flights.has(record.accountId) || this.mutations.has(record.accountId)) fail('busy', '此账号正在更新，请完成后重试。');
     this.mutations.add(record.accountId);
+    this.#cancelUses(record.accountId);
     try { await this.write(record, persistent, signal); if (persistent) this.sessions.delete(record.accountId); return record; }
     finally { this.mutations.delete(record.accountId); }
   }
   async #accountRecords() {
     check(this.lifetime.signal);
     const result = new Map();
-    const records = await this.storage.list();
+    const records = await this.storage.list(validateRecord);
     check(this.lifetime.signal);
     for (const record of records) {
-      try {
-        const validated = validateRecord(record, record.accountId);
-        result.set(validated.accountId, {record: validated, persistent: true});
-      } catch { /* A corrupt account does not hide other accounts. */ }
+      result.set(record.accountId, {record, persistent: true});
     }
     for (const record of this.sessions.values()) result.set(record.accountId, {record, persistent: false});
     return [...result.values()];
@@ -117,22 +120,43 @@ class Credentials {
     });
   }
   async use(id, operation, signal) {
-    check(signal); id = decimalId(id);
+    check(signal); check(this.lifetime.signal); id = decimalId(id);
     if (this.mutations.has(id)) fail('busy', '账号配置正在更新。');
-    let record = await this.load(id);
-    if (record.pending) {
-      if (this.flights.has(id)) record = await waitFor(this.flights.get(id), signal);
-      else fail('repair', '凭据正在其他设备续期或上次续期中断；同步完成后重试，必要时重新授权。');
+    const controller = new AbortController();
+    const use = {id, cancel: () => controller.abort()};
+    this.activeUses.add(use);
+    signal?.addEventListener('abort', use.cancel, {once: true});
+    try { return await waitFor(this.#useToken(id, operation, controller.signal), controller.signal); }
+    finally {
+      this.activeUses.delete(use);
+      signal?.removeEventListener('abort', use.cancel);
     }
-    if (record.expiresAt !== null && record.expiresAt <= this.now() + RENEWAL_WINDOW_MS) record = await this.refresh(id, record, signal);
+  }
+  #cancelUses(id) {
+    for (const use of this.activeUses) if (id === undefined || use.id === id) use.cancel();
+  }
+  async #useToken(id, operation, signal) {
+    let rotation = this.flights.get(id), record;
+    if (!rotation) {
+      record = await this.load(id);
+      check(signal);
+      rotation = this.flights.get(id);
+    }
+    if (rotation) record = await waitFor(rotation, signal);
+    else {
+      if (record.pending) fail('repair', '凭据正在其他设备续期或上次续期中断；同步完成后重试，必要时重新授权。');
+      if (record.expiresAt !== null && record.expiresAt <= this.now() + RENEWAL_WINDOW_MS) record = await this.refresh(id, record, signal);
+    }
     check(signal);
-    try { return await operation(record.accessToken); }
+    try { return await operation(record.accessToken, signal); }
     catch (error) {
       if (!(error instanceof CloudError) || error.code !== 'unauthorized') throw error;
       check(signal);
       const latest = await this.load(id);
+      check(signal);
       const next = latest.revision !== record.revision && !latest.pending ? latest : await this.refresh(id, record, signal);
-      check(signal); return operation(next.accessToken); // At most one authenticated retry.
+      check(signal);
+      return operation(next.accessToken, signal); // At most one authenticated retry.
     }
   }
   refresh(id, previous, signal) {
@@ -185,9 +209,10 @@ class Credentials {
     id = decimalId(id); check(this.lifetime.signal);
     if (this.flights.has(id) || this.mutations.has(id)) fail('busy', '账号正在更新，请完成后移除。');
     this.mutations.add(id);
+    this.#cancelUses(id);
     try { await this.storage.remove(id); this.sessions.delete(id); }
     finally { this.mutations.delete(id); }
   }
-  close() { this.lifetime.abort(); this.sessions.clear(); }
+  close() { this.lifetime.abort(); this.#cancelUses(); this.sessions.clear(); }
 }
 module.exports = {OpenListAuth, Credentials, validateRecord, token, pairOf};

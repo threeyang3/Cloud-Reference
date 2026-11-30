@@ -23,7 +23,7 @@ export interface CloudPage {
   scopeFiltered?: boolean;
 }
 export interface Opener {
-  id: string; // "web" is reserved.
+  id: string; // "web" and "baidu-client" are reserved.
   label?: string;
   canOpen(ref: CloudReference): boolean;
   open(ref: CloudReference, options: RequestOptions): Promise<unknown> | unknown;

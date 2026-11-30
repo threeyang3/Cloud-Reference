@@ -3,7 +3,14 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const {Credentials,OpenListAuth}=require('../src/auth.cjs');const {CloudError}=require('../src/reference.cjs');
 const tick=()=>new Promise(r=>setImmediate(r));
 function fixture(renew=async()=>({accessToken:'new-access',refreshToken:'new-refresh',expiresAt:null})){
-  let serial=0;const map=new Map(),storage={read:async id=>map.get(id)?{...map.get(id)}:null,write:async(id,r)=>{map.set(id,{...r});},list:async()=>[...map.values()],remove:async id=>{map.delete(id);}};
+  let serial=0;const map=new Map(),storage={read:async id=>map.get(id)?{...map.get(id)}:null,write:async(id,r)=>{map.set(id,{...r});},remove:async id=>{map.delete(id);},
+    list: async validate => {
+      const records = [];
+      for (const [id, record] of map) {
+        try { records.push(validate(record, id)); } catch (error) { if (!(error instanceof CloudError)) throw error; }
+      }
+      return records;
+    }};
   const credentials=new Credentials(storage,new Map([['openlist',{renew}]]),{makeId:()=>String(++serial)});return {credentials,map,storage};
 }
 const identity={accountId:'123',label:'账号'},pair={accessToken:'old-access',refreshToken:'old-refresh',expiresAt:null};
@@ -83,4 +90,106 @@ test('cancelled account install writes no credentials',async()=>{
 test('provider cannot smuggle alternate account or auth profile in renewal response',async()=>{
   const {credentials:c,map}=fixture(async()=>({...pair,accountId:'999',profile:'evil',label:'evil',pending:'evil'}));
   await c.install(identity,pair,'openlist',true);await c.refresh('123',await c.load('123'));assert.equal(map.get('123').accountId,'123');assert.equal(map.get('123').profile,'openlist');assert.equal(map.get('123').pending,undefined);
+});
+
+test('a request arriving before renewal dispatch uses the rotated token once', async () => {
+  const {credentials} = fixture();
+  let entered, allowDispatch;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const release = new Promise(resolve => { allowDispatch = resolve; });
+  credentials.providers.set('openlist', {supportsDispatchHook: true, async renew(_refresh, _signal, prepare) {
+    entered();
+    await release;
+    await prepare();
+    return {accessToken: 'rotated-access', refreshToken: 'rotated-refresh', expiresAt: null};
+  }});
+  await credentials.install(identity, pair, 'openlist', false);
+  const refresh = credentials.refresh(identity.accountId, await credentials.load(identity.accountId));
+  await waiting;
+  const tokens = [];
+  const request = credentials.use(identity.accountId, async value => {
+    tokens.push(value);
+    if (value === pair.accessToken) throw new CloudError('unauthorized', 'Expired fixture token');
+    return value;
+  });
+  await tick();
+  allowDispatch();
+  await refresh;
+  assert.equal(await request, 'rotated-access');
+  assert.deepEqual(tokens, ['rotated-access']);
+});
+
+for (const reason of ['close', 'cancel']) {
+  test('session install cannot commit after ' + reason + ' at the save boundary', async () => {
+    const {credentials} = fixture();
+    const controller = new AbortController();
+    const install = credentials.install(identity, pair, 'openlist', false, controller.signal);
+    if (reason === 'close') credentials.close();
+    else controller.abort();
+    await assert.rejects(install, {code: 'cancelled'});
+    assert.equal(credentials.sessions.size, 0);
+  });
+}
+
+for (const operation of ['remove', 'reauthorize']) {
+  for (const readNumber of [1, 2]) {
+    test(operation + ' during credential read ' + readNumber + ' stops the old request before dispatch', async () => {
+      const {credentials, storage} = fixture();
+      await credentials.install(identity, pair, 'openlist', true);
+      const read = storage.read;
+      let reads = 0, notifyRead, releaseRead;
+      const started = new Promise(resolve => { notifyRead = resolve; });
+      const resume = new Promise(resolve => { releaseRead = resolve; });
+      storage.read = async id => {
+        const record = await read(id);
+        if (++reads === readNumber) {
+          notifyRead();
+          await resume;
+        }
+        return record;
+      };
+      const dispatched = [];
+      const request = credentials.use(identity.accountId, async value => {
+        dispatched.push(value);
+        if (readNumber === 2 && dispatched.length === 1) throw new CloudError('unauthorized', 'Expired fixture token');
+        return value;
+      });
+      await started;
+      if (operation === 'remove') await credentials.remove(identity.accountId);
+      else await credentials.install(identity, {...pair, accessToken: 'replacement'}, 'openlist', true);
+      releaseRead();
+      await assert.rejects(request, {code: 'cancelled'});
+      assert.deepEqual(dispatched, readNumber === 1 ? [] : [pair.accessToken]);
+      if (operation === 'reauthorize') assert.equal(await credentials.use(identity.accountId, async value => value), 'replacement');
+    });
+  }
+}
+
+test('removing an account cancels its queued provider request and leaves other accounts running', async () => {
+  const {BaiduProvider} = require('../src/baidu.cjs');
+  const {RequestGate} = require('../src/runtime.cjs');
+  const {credentials} = fixture();
+  await credentials.install(identity, pair, 'openlist', false);
+  const other = {accountId: '456', label: 'Other fixture'};
+  await credentials.install(other, {...pair, accessToken: 'other-token'}, 'openlist', false);
+  const gate = new RequestGate(1);
+  let release;
+  const blocking = gate.run(() => new Promise(resolve => { release = resolve; }));
+  const sent = [];
+  const provider = new BaiduProvider({json: (url, {signal}) => gate.run(async () => {
+    sent.push(url.searchParams.get('access_token'));
+    return {errno: 0};
+  }, signal)}, credentials);
+  const discarded = provider.request(identity.accountId, '/fixture', {});
+  const rejected = assert.rejects(discarded, {code: 'cancelled'});
+  const kept = provider.request(other.accountId, '/fixture', {});
+  await tick();
+  assert.equal(gate.queue.length, 2);
+  await credentials.remove(identity.accountId);
+  await rejected;
+  assert.equal(gate.queue.length, 1);
+  release();
+  await Promise.all([blocking, kept]);
+  assert.deepEqual(sent, ['other-token']);
+  assert.equal(credentials.activeUses.size, 0);
 });

@@ -46,3 +46,164 @@ test('per-item missing metadata is reported as not-found before shape validation
 test('empty search page cannot promise unbounded continuation',async()=>{
   const {p}=provider([{errno:0,list:[],has_more:1}]);await assert.rejects(p.search(folder,'x'),e=>e.code==='protocol');
 });
+
+for (const method of ['browse', 'search']) {
+  test(`${method} warms names from validated entries; opening still resolves the latest identity`, async () => {
+    const {p, calls} = provider([
+      {errno: 0, list: [entry('100', '/a', 1)]},
+      {errno: 0, list: [entry('200', '/a/before.pdf')]},
+      {errno: 0, list: [entry('200', '/moved/after.pdf')]},
+    ]);
+    const service = new CloudService(p);
+    try {
+      const page = method === 'browse' ? await service.browse(folder) : await service.search(folder, 'before');
+      const item = {...page.items[0]};
+      page.items[0].name = 'consumer edit';
+      const cached = await service.resolve(item);
+      assert.equal(cached.name, 'before.pdf');
+      assert.equal(calls.length, 2);
+      let opened;
+      service.registerOpener({id: 'fixture', canOpen: () => true, open: ref => { opened = ref; }});
+      await service.openWith('fixture', item);
+      assert.equal(opened.path, '/moved/after.pdf');
+      assert.equal(calls.length, 3);
+    } finally { service.close(); }
+  });
+}
+
+test('invalid public browse/search arguments cause zero provider requests', async () => {
+  const {p, calls} = provider([]);
+  const service = new CloudService(p);
+  try {
+    const file = {...folder, kind:'file'};
+    for (const request of [
+      () => service.search(folder, ' '), () => service.search(folder, 'x', {offset: 2}),
+      () => service.browse(folder, {offset: -1}), () => service.search(file, 'x'), () => service.browse(file),
+    ]) await assert.rejects(request(), error => error.code === 'invalid');
+    assert.equal(calls.length, 0);
+  } finally { service.close(); }
+});
+
+test('a late page cannot restore stale metadata after a fresh file lookup failed', async () => {
+  const file = {...folder, fileId: '200', kind: 'file', path: '/a/deleted', name: 'deleted'};
+  let release, metadataRequests = 0;
+  const service = new CloudService({
+    stat: async ref => {
+      if (ref.kind === 'folder') return ref;
+      metadataRequests++;
+      throw new Error('removed');
+    },
+    list: () => new Promise(resolve => { release = resolve; }),
+  });
+  try {
+    const page = service.browse(folder);
+    await new Promise(resolve => setImmediate(resolve));
+    await assert.rejects(service.resolve(file, {fresh: true}), /removed/);
+    release({items: [file], nextOffset: null});
+    await page;
+    await assert.rejects(service.resolve(file), /removed/);
+    assert.equal(metadataRequests, 2);
+  } finally { service.close(); }
+});
+
+test('a cancelled or invalidated directory page cannot deliver or cache late items', async () => {
+  for (const cancel of ['signal', 'clear', 'close']) {
+    const controller = new AbortController();
+    let release;
+    const service = new CloudService({
+      stat: async ref => ref,
+      list: () => new Promise(resolve => { release = resolve; }),
+    });
+    try {
+      const page = service.browse(folder, {signal: controller.signal});
+      await new Promise(resolve => setImmediate(resolve));
+      if (cancel === 'signal') controller.abort();
+      if (cancel === 'clear') service.cache.clear();
+      if (cancel === 'close') service.close();
+      const file = {...folder, fileId: '200', kind: 'file', path: '/a/file'};
+      release({items: [file], nextOffset: null});
+      await assert.rejects(page, error => error.code === 'cancelled');
+      assert.equal(service.cache.values.has('baidu:' + folder.accountId + ':file:200'), false);
+    } finally { service.close(); }
+  }
+});
+
+test('an older in-flight file lookup that reports deletion wins over a concurrent listing', async () => {
+  const file = {...folder, fileId:'200', kind:'file', name:'removed', path:'/a/removed'};
+  let refuseFile, releasePage;
+  const service = new CloudService({
+    stat: ref => ref.kind === 'folder' ? ref : new Promise((_resolve, reject) => { refuseFile = reject; }),
+    list: () => new Promise(resolve => { releasePage = resolve; }),
+  });
+  try {
+    const reading = assert.rejects(service.resolve(file, {fresh:true}), /removed/);
+    const listing = service.browse(folder);
+    await new Promise(resolve => setImmediate(resolve));
+    refuseFile(new Error('removed'));
+    await reading;
+    releasePage({items:[file], nextOffset:null});
+    await listing;
+    assert.equal(service.cache.values.has('baidu:' + file.accountId + ':file:200'), false);
+  } finally { service.close(); }
+});
+
+test('refreshing a directory updates a cached listing after a file rename', async () => {
+  const before = {...folder, kind: 'file', fileId: '200', name: 'before.pdf', path: '/a/before.pdf'};
+  const after = {...before, name: 'after.pdf', path: '/a/after.pdf'};
+  let listed = before;
+  const service = new CloudService({
+    stat: async ref => { assert.equal(ref.kind, 'folder'); return ref; },
+    list: async () => ({items: [listed], nextOffset: null})
+  });
+  try {
+    await service.browse(folder);
+    assert.equal((await service.resolve(before)).name, before.name);
+    listed = after;
+    await service.browse(folder);
+    assert.equal((await service.resolve(before)).path, after.path);
+  } finally { service.close(); }
+});
+
+test('overlapping directory and search snapshots retain the newer page when it returns first', async () => {
+  const before = {...folder, kind: 'file', fileId: '200', name: 'before.pdf', path: '/a/before.pdf'};
+  const after = {...before, name: 'after.pdf', path: '/a/after.pdf'};
+  let releaseList, releaseSearch;
+  const service = new CloudService({
+    stat: async ref => { assert.equal(ref.kind, 'folder'); return ref; },
+    list: () => new Promise(resolve => { releaseList = resolve; }),
+    search: () => new Promise(resolve => { releaseSearch = resolve; })
+  });
+  try {
+    // Starting both operations together also shares the directory ID lookup.
+    const oldPage = service.browse(folder), newPage = service.search(folder, 'after');
+    await new Promise(resolve => setImmediate(resolve));
+    releaseSearch({items: [after], nextOffset: null});
+    await newPage;
+    releaseList({items: [before], nextOffset: null});
+    await oldPage;
+    assert.equal((await service.resolve(before)).path, after.path);
+  } finally { service.close(); }
+});
+
+test('an ID lookup completed during a directory request takes priority over the late list response', async () => {
+  const before = {...folder, kind: 'file', fileId: '200', name: 'before.pdf', path: '/a/before.pdf'};
+  const after = {...before, name: 'after.pdf', path: '/moved/after.pdf'};
+  let releaseList, fileQueries = 0;
+  const service = new CloudService({
+    stat: async ref => {
+      if (ref.kind === 'folder') return ref;
+      fileQueries++;
+      return after;
+    },
+    list: () => new Promise(resolve => { releaseList = resolve; })
+  });
+  try {
+    const page = service.browse(folder);
+    await new Promise(resolve => setImmediate(resolve));
+    await service.resolve(before);
+    releaseList({items: [before], nextOffset: null});
+    await page;
+    assert.equal((await service.resolve(before)).path, after.path);
+    assert.equal(fileQueries, 1);
+  } finally { service.close(); }
+});
