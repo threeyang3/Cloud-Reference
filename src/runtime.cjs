@@ -36,7 +36,9 @@ class RequestGate {
 class MetadataCache {
   constructor({limit=256,ttl=120000,now=Date.now}={}){
     this.limit=limit;this.ttl=ttl;this.now=now;this.values=new Map();this.pending=new Map();this.closed=false;this.hits=0;this.loads=0;this.merged=0;
-    this.generation=0;this.revision=0;this.sequence=0;
+    this.generation=0;this.sequence=0;
+    this.invalidated = new Map();
+    this.discardPagesThrough = 0;
   }
   nextSequence() { return ++this.sequence; }
   store(key, value, sequence) {
@@ -49,8 +51,20 @@ class MetadataCache {
   // finish, then only a page requested afterwards can supersede their result.
   prime(key, value, sequence = this.nextSequence()) {
     const previous = this.values.get(key);
-    if (!this.closed && !this.pending.has(key) && (!previous || previous.sequence < sequence)) {
+    if (!this.closed && sequence > this.discardPagesThrough && sequence > (this.invalidated.get(key) || 0) &&
+        !this.pending.has(key) && (!previous || previous.sequence < sequence)) {
       this.store(key, value, sequence);
+    }
+  }
+  markInvalid(key) {
+    if (!this.limit || !this.ttl) return;
+    this.invalidated.delete(key);
+    this.invalidated.set(key, this.nextSequence());
+    if (this.invalidated.size > this.limit) {
+      // An older in-flight page cannot safely refill an expired invalidation.
+      const oldest = this.invalidated.keys().next().value;
+      this.discardPagesThrough = this.invalidated.get(oldest);
+      this.invalidated.delete(oldest);
     }
   }
   peek(key) {
@@ -77,7 +91,7 @@ class MetadataCache {
         }return value;
       }).catch(error => {
         // A file may have disappeared while a directory page was loading.
-        if (this.pending.get(key) === current) this.revision++;
+        if (this.pending.get(key) === current) this.markInvalid(key);
         throw error;
       });
       // Release subscribers on invalidation/unload even if a custom loader does
@@ -93,11 +107,23 @@ class MetadataCache {
   }
   // A fresh foreground read bypasses a saved value but joins a live request.
   // Reserve invalidate() for identity/account changes that really cancel work.
-  evict(key){this.revision++;this.values.delete(key);}
-  invalidate(key){this.evict(key);const e=this.pending.get(key);if(e){this.pending.delete(key);e.controller.abort();}}
-  clearStored(){this.revision++;this.values.clear();}
+  evict(key){this.values.delete(key);}
+  invalidate(key){
+    this.markInvalid(key); this.evict(key);
+    const entry=this.pending.get(key);
+    if(entry){this.pending.delete(key);entry.controller.abort();}
+  }
+  clearMatching(matches) {
+    for (const key of this.values.keys()) if (matches(key)) this.values.delete(key);
+    for (const key of this.invalidated.keys()) if (matches(key)) this.invalidated.delete(key);
+    for (const [key, entry] of this.pending) if (matches(key)) {
+      this.pending.delete(key);
+      entry.controller.abort();
+    }
+  }
+  clearStored(){this.discardPagesThrough=this.nextSequence();this.invalidated.clear();this.values.clear();}
   diagnostics(){return {entries:this.values.size,pending:this.pending.size,hits:this.hits,loads:this.loads,merged:this.merged};}
-  clear(){this.generation++;this.values.clear();for(const e of this.pending.values())e.controller.abort();this.pending.clear();}
+  clear(){this.generation++;this.clearStored();for(const e of this.pending.values())e.controller.abort();this.pending.clear();}
   close(){this.closed=true;this.clear();}
 }
 /** Low-priority visible-label lookups, separate from user initiated requests. */

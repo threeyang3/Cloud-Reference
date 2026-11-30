@@ -70,17 +70,19 @@ test('closing authorization during verification never enables saving a late resu
 
 test('targeted reauthorization discards a different account and retains the selected storage mode', async () => {
   const installs = [];
+  const invalidated = [];
   let verifiedAccountId = '2';
   const plugin = {app: {}, modals: new Set(),
     provider: {verify: async () => ({accountId: verifiedAccountId, label: 'Fixture'})},
     credentials: {install: async (identity, _pair, _profile, persistent) => installs.push([identity.accountId, persistent])},
-    service: {cache: {clear() {}}}};
+    service: {invalidateAccount: id => invalidated.push(id)}};
   const pair = {accessToken: 'a', refreshToken: 'r', expiresAt: null};
   const modal = new AuthModal(plugin, {account: {accountId: '1', label: 'Fixture', persistent: true}});
   modal.open();
   await modal.obtain(async () => pair);
   assert.equal(modal.save.disabled, true);
   assert.equal(modal.candidate, null);
+  assert.deepEqual(invalidated, []);
   assert.match(modal.status.textContent, /其他账号/);
   verifiedAccountId = '1';
   await modal.obtain(async () => pair);
@@ -88,6 +90,7 @@ test('targeted reauthorization discards a different account and retains the sele
   modal.save.handlers.click[0]();
   await tick();
   assert.deepEqual(installs, [['1', true]]);
+  assert.deepEqual(invalidated, ['1']);
   assert.equal(plugin.modals.size, 0);
 });
 
@@ -110,6 +113,32 @@ function settingsFixture() {
   const tab = new SettingsTab(plugin);
   return {tab, plugin, calls, container: tab.containerEl};
 }
+
+test('settings invalidates only the successfully removed account', async () => {
+  const {tab, plugin, container} = settingsFixture();
+  plugin.modals = new Set();
+  const selected = '9223372036854775807';
+  let ids = ['123', selected];
+  plugin.credentials.accountDetails = async () => ids.map(accountId =>
+    ({accountId, label: 'Fixture', status: 'connected'}));
+  const invalidated = [];
+  plugin.service.invalidateAccount = id => invalidated.push(id);
+  plugin.credentials.remove = async () => { throw Error('fixture write failure'); };
+  tab.display(); await tick();
+  descendants(container).filter(node => node.textContent === '移除凭据')[1].handlers.click[0]();
+  await tick();
+  const [modal] = plugin.modals;
+  const confirm = findText(modal.contentEl, '确认移除');
+  confirm.handlers.click[0](); await tick();
+  assert.deepEqual(invalidated, []);
+  assert.equal(plugin.modals.size, 1);
+  plugin.credentials.remove = async id => { ids = ids.filter(item => item !== id); };
+  confirm.handlers.click[0](); await tick();
+  assert.deepEqual(ids, ['123']);
+  assert.deepEqual(invalidated, [selected]);
+  assert.equal(plugin.modals.size, 0);
+  tab.hide();
+});
 
 test('settings reads authorization locally and verifies root access only when asked', async () => {
   const {tab, calls, container} = settingsFixture();

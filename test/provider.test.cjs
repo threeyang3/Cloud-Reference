@@ -207,3 +207,70 @@ test('an ID lookup completed during a directory request takes priority over the 
     assert.equal(fileQueries, 1);
   } finally { service.close(); }
 });
+
+test('opening an unrelated file while refreshing a listing preserves new and renamed entries', async () => {
+  const first = {...folder, kind: 'file', fileId: '200', name: 'old.pdf', path: '/a/old.pdf'};
+  const renamed = {...first, name: 'new.pdf', path: '/a/new.pdf'};
+  const added = {...first, fileId: '201', name: 'added.pdf', path: '/a/added.pdf'};
+  const other = {...first, fileId: '202'};
+  let listCalls = 0, finishPage;
+  const stats = [];
+  const service = new CloudService({
+    stat: async ref => { stats.push(ref.fileId); return ref; },
+    list: () => ++listCalls === 1 ? {items: [first]} : new Promise(resolve => { finishPage = resolve; }),
+  });
+  try {
+    await service.browse(folder);
+    const refreshed = service.browse(folder);
+    await new Promise(setImmediate);
+    await service.resolve(other, {fresh: true});
+    finishPage({items: [renamed, added]});
+    await refreshed;
+    assert.equal((await service.resolve(first)).path, renamed.path);
+    assert.equal((await service.resolve(added)).path, added.path);
+    assert.deepEqual(stats, [folder.fileId, folder.fileId, other.fileId]);
+  } finally { service.close(); }
+});
+
+test('account invalidation cancels only its metadata, pages and opens, and late results cannot refill them', async () => {
+  const removed = {...folder, accountId: '12'};
+  const other = {...folder, accountId: '123'};
+  const cachedFile = {...removed, kind: 'file', fileId: '201', name: 'seed', path: '/a/seed'};
+  const openingFile = {...cachedFile, fileId: '202'};
+  const pageFile = {...cachedFile, fileId: '203'};
+  const pageReplies = new Map(), metadataReplies = new Map(), opened = [];
+  const service = new CloudService({
+    stat: (ref, signal) => ref.fileId !== '202' ? ref : new Promise(resolve => {
+      metadataReplies.set(ref.accountId, {signal, finish: () => resolve(ref)});
+    }),
+    list: async () => ({items: []}),
+    search: (ref, _query, {signal}) => new Promise(resolve => {
+      pageReplies.set(ref.accountId, {signal, finish: () => resolve({items: [{...pageFile, accountId: ref.accountId}]})});
+    }),
+  });
+  try {
+    service.registerOpener({id: 'fixture', canOpen: () => true, open: ref => opened.push(ref.accountId)});
+    await service.resolve(cachedFile); await service.resolve({...cachedFile, accountId: other.accountId});
+    const oldPage = assert.rejects(service.search(removed, 'fixture'), {code: 'cancelled'});
+    const oldOpen = assert.rejects(service.openWith('fixture', openingFile), {code: 'cancelled'});
+    const otherPage = service.search(other, 'fixture');
+    const otherOpen = service.openWith('fixture', {...openingFile, accountId: other.accountId});
+    await new Promise(setImmediate);
+    service.invalidateAccount(removed.accountId);
+    await Promise.all([oldPage, oldOpen]); // Ignore-abort provider still hasn't completed.
+    for (const pending of [pageReplies, metadataReplies]) {
+      assert.equal(pending.get(removed.accountId).signal.aborted, true);
+      assert.equal(pending.get(other.accountId).signal.aborted, false);
+      pending.get(removed.accountId).finish();
+      pending.get(other.accountId).finish();
+    }
+    await Promise.all([otherPage, otherOpen]);
+    assert.deepEqual(opened, [other.accountId]);
+    for (const file of [cachedFile, openingFile, pageFile]) {
+      assert.equal(service.cache.peek('baidu:12:file:' + file.fileId), undefined);
+      assert.equal(service.cache.peek('baidu:123:file:' + file.fileId)?.accountId, other.accountId);
+    }
+    assert.equal(service.pages.size, 0);
+    await service.browse(removed); // A new session with the same ID can start immediately.
+  } finally { service.close(); }
+});

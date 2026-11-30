@@ -61,7 +61,8 @@ class AuthModal extends TrackedModal {
         const {identity, pair} = this.candidate;
         const persistent = this.account?.persistent ?? this.persist.checked;
         await this.plugin.credentials.install(identity, pair, 'openlist', persistent, this.life.signal);
-        this.plugin.service.cache.clear(); if (this.life.signal.aborted) return;
+        this.plugin.service.invalidateAccount(identity.accountId);
+        if (this.life.signal.aborted) return;
         new Notice(`已连接 ${identity.label}`); this.close(); this.onSaved?.();
       } catch (e) { if (!this.life.signal.aborted) this.status.textContent = publicError(e); }
       finally { this.busy = false; if (!this.life.signal.aborted) this.controls(); }
@@ -432,7 +433,7 @@ class SettingsTab extends PluginSettingTab {
           remove.disabled = true;
           try {
             await this.plugin.credentials.remove(account.accountId);
-            this.plugin.service.cache.clear();
+            this.plugin.service.invalidateAccount(account.accountId);
             confirmation.close();
             await reload();
           } finally { remove.disabled = false; }
