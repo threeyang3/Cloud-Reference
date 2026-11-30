@@ -47,9 +47,9 @@ function anchor(r = ref, label = r.name) {
     emit(type) { for (const fn of [...(handlers.get(type) || [])]) fn({preventDefault() {}, stopPropagation() {}}); },
   };
 }
-function render(plugin, links, observers = []) {
+function render(plugin, links, observers = [], sharedDocument) {
   const element = {querySelector: () => links[0], querySelectorAll: () => links,
-    ownerDocument: {defaultView: {IntersectionObserver: class {
+    ownerDocument: sharedDocument || {defaultView: {IntersectionObserver: class {
       constructor(callback) { this.callback = callback; observers.push(this); }
       observe() {} unobserve() {} disconnect() { this.disconnected = true; }
     }}}};
@@ -241,4 +241,117 @@ test('async capability checks are rejected without leaking a rejected promise', 
   service.registerOpener({id: 'reader', canOpen() { return Promise.reject(Error('fixture async check')); }, open() { opened = true; }});
   await assert.rejects(service.openWith('reader', ref), e => e.code === 'opener'); await tick();
   assert.equal(opened, false); service.close();
+});
+
+test('one viewport observer serves 100 simultaneously mounted sections per document and releases all anchors', async t => {
+  const {plugin} = fixture(t); await plugin.onload();
+  const observers = [], first = render(plugin, [anchor()], observers);
+  const sections = [first];
+  for (let i = 1; i < 100; i++) sections.push(render(plugin, [anchor()], observers, first.containerEl.ownerDocument));
+  assert.equal(observers.length, 1);
+  const popupObservers = [], popup = render(plugin, [anchor()], popupObservers);
+  assert.equal(popupObservers.length, 1);
+  for (const child of sections.slice(1)) child.unload();
+  assert.ok(!observers[0].disconnected);
+  first.unload();
+  assert.equal(observers[0].disconnected, true);
+  assert.ok(!popupObservers[0].disconnected);
+  popup.unload();
+});
+
+test('changing dynamic names on an open note restores snapshots and isolates previous requests', async t => {
+  const {plugin} = fixture(t); await plugin.onload();
+  const a = anchor(), observers = [];
+  plugin.settings.dynamicNames = false;
+  const child = render(plugin, [a], observers);
+  assert.equal(observers.length, 0);
+  plugin.settings.dynamicNames = true; child.setDynamicNames(true);
+  plugin.resolve = async () => ({...ref, name: 'renamed.pdf', path: '/renamed.pdf'});
+  observers[0].callback([{target: a, isIntersecting: true}]); await tick();
+  assert.equal(a.textContent, 'renamed.pdf');
+  let release, signal;
+  plugin.resolve = (_, options) => { signal = options.signal; return new Promise(r => { release = r; }); };
+  a.emit('mouseenter');
+  plugin.settings.dynamicNames = false; child.setDynamicNames(false);
+  assert.equal(signal.aborted, true);
+  assert.equal(a.textContent, ref.name); assert.equal(a.title, ref.path);
+  plugin.settings.dynamicNames = true; child.setDynamicNames(true);
+  plugin.resolve = async () => ({...ref, name: 'latest.pdf', path: '/latest.pdf'});
+  observers.at(-1).callback([{target: a, isIntersecting: true}]); await tick();
+  release({...ref, name: 'stale.pdf', path: '/stale.pdf'}); await tick();
+  assert.equal(a.textContent, 'latest.pdf'); assert.equal(a.title, '/latest.pdf');
+  a.textContent = 'manual'; a.title = 'manual title';
+  plugin.settings.dynamicNames = false; child.setDynamicNames(false);
+  assert.equal(a.textContent, 'manual'); assert.equal(a.title, 'manual title');
+});
+
+test('opening respects folder and file preferences, with explicit openers and extension overrides taking precedence', async t => {
+  const {plugin} = fixture(t);
+  plugin.loadData = async () => ({fileOpenMode: 'web', folderOpenMode: 'browse', openers: {pdf: 'baidu-client'}});
+  await plugin.onload(); plugin.supportsBaiduClient = () => true;
+  let stats = 0; const opened = [];
+  plugin.provider.stat = async entry => { stats++; return entry; };
+  plugin.launchBaiduClient = async () => opened.push('native');
+  plugin.external = async () => opened.push('web');
+  plugin.pick = async () => { opened.push('picker'); return null; };
+  await plugin.open({...ref, kind: 'folder'});
+  assert.equal(stats, 0);
+  await plugin.open(ref);
+  await plugin.open({...ref, name: 'other.txt', path: '/other.txt'});
+  await plugin.open(ref, {opener: 'web'});
+  assert.deepEqual(opened, ['picker', 'native', 'web', 'web']);
+  assert.equal(stats, 3);
+  plugin.settings.folderOpenMode = 'web'; await plugin.open({...ref, kind: 'folder'});
+  assert.equal(opened.at(-1), 'web');
+});
+
+test('preferences from another platform use its available defaults and invalid saved values are ignored', async t => {
+  const {plugin} = fixture(t);
+  plugin.loadData = async () => ({fileOpenMode: 'baidu-client', folderOpenMode: 'baidu-client', dynamicNames: false,
+    searchMode: 'unexpected', defaultAccountId: 123, openers: {txt: 'reader', INVALID: 'unused'}});
+  await plugin.onload(); plugin.supportsBaiduClient = () => false;
+  assert.equal(plugin.settings.dynamicNames, false);
+  assert.equal(plugin.settings.defaultAccountId, null);
+  assert.equal(plugin.settings.searchMode, 'auto');
+  assert.deepEqual(Object.keys(plugin.settings.openers), ['txt']);
+  const opened = []; plugin.pick = async () => { opened.push('browse'); return null; };
+  plugin.external = async () => opened.push('web');
+  plugin.provider.stat = async entry => entry;
+  await plugin.open({...ref, kind: 'folder'}); await plugin.open(ref);
+  assert.deepEqual(opened, ['browse', 'web']);
+  assert.equal(plugin.settings.fileOpenMode, 'baidu-client');
+});
+
+test('cache settings change retention immediately while active consumers still share their request', async t => {
+  const {plugin} = fixture(t); plugin.loadData = async () => ({metadataCacheMode: 'short'}); await plugin.onload();
+  const {service} = plugin;
+  let now = 0, calls = 0, release;
+  service.cache.now = () => now;
+  plugin.provider.stat = async () => ({...ref, name: 'name-' + ++calls});
+  await plugin.resolve(ref); now += 29999;
+  assert.equal((await plugin.resolve(ref)).name, 'name-1');
+  now++; assert.equal((await plugin.resolve(ref)).name, 'name-2');
+  plugin.provider.stat = () => { calls++; return new Promise(resolve => { release = resolve; }); };
+  const first = plugin.resolve(ref, {fresh: true}); await tick();
+  service.cache.clearStored(); service.setMetadataCacheMode('off');
+  const other = plugin.resolve(ref); await tick();
+  assert.equal(calls, 3);
+  release(ref); await Promise.all([first, other]);
+  assert.equal(service.cache.diagnostics().entries, 0);
+  service.setMetadataCacheMode('standard'); assert.equal(service.cache.ttl, 120000);
+});
+
+test('50 visible labels already in cache all render even when their count exceeds the name queue budget', async t => {
+  const {plugin} = fixture(t); await plugin.onload();
+  const links = Array.from({length: 50}, (_, i) => {
+    const item = {...ref, fileId: String(i + 1)};
+    plugin.service.cache.prime('baidu:123:file:' + item.fileId, {...item, name: i + '.pdf'});
+    return anchor(item);
+  });
+  const observed = []; render(plugin, links, observed);
+  observed[0].callback(links.map(target => ({target, isIntersecting: true})));
+  assert.deepEqual(links.map(a => a.textContent), links.map((_, i) => i + '.pdf'));
+  assert.equal(plugin.names.gate.peak, 0);
+  assert.equal(plugin.transport.count, 0);
+  assert.equal(plugin.service.cache.diagnostics().hits, 50);
 });

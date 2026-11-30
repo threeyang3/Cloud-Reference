@@ -169,6 +169,54 @@
   margin-block-start: 0.25rem;
 }
 
+.cr-settings-account-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.125rem 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.cr-settings-preference {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.375rem 1rem;
+  padding-block: 0.75rem;
+}
+
+.cr-settings-preference + .cr-settings-preference {
+  border-block-start: 1px solid var(--cr-settings-border);
+}
+
+.cr-settings-pref-name {
+  font-weight: var(--font-medium);
+}
+
+.cr-settings-pref-help {
+  margin: 0.125rem 0 0;
+  color: var(--cr-settings-muted);
+  font-size: var(--font-small);
+  line-height: 1.45;
+}
+
+.cr-settings-preference > select {
+  min-inline-size: 0;
+  max-inline-size: 17rem;
+  text-overflow: ellipsis;
+}
+
+.cr-settings-preference > .cr-settings-feedback {
+  grid-column: 1 / -1;
+}
+
+.cr-settings-preference > .cr-settings-feedback:empty {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
 .cr-settings-status {
   display: inline-flex;
   align-items: center;
@@ -300,6 +348,15 @@
 }
 
 @container cr-settings (max-width: 30rem) {
+  .cr-settings-preference {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cr-settings-preference > select {
+    max-inline-size: 100%;
+    justify-self: start;
+  }
+
   .cr-settings-rule {
     grid-template-columns: minmax(3.25rem, auto) minmax(0, 1fr);
   }

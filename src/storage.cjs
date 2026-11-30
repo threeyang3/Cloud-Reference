@@ -37,7 +37,9 @@ class CredentialFiles {
       if (!stat.isFile() || stat.size > 32768 || stat.ino !== initial.ino || stat.dev !== initial.dev) throw new CloudError('storage', '凭据文件在读取时发生变化。');
       const buffer = Buffer.alloc(32769); let offset = 0;
       for (;;) { const {bytesRead} = await handle.read(buffer, offset, buffer.length - offset, offset); if (!bytesRead) break; offset += bytesRead; if (offset > 32768) throw new CloudError('storage', '凭据文件过大。'); }
-      return parseJsonBytes(buffer.subarray(0, offset));
+      const record = parseJsonBytes(buffer.subarray(0, offset));
+      if (!record || typeof record !== 'object' || Array.isArray(record)) throw new CloudError('storage', '凭据文件无效。');
+      return record;
     } catch (error) {
       if (error.code === 'ENOENT') return null;
       if (error instanceof CloudError) throw error;
@@ -68,9 +70,8 @@ class CredentialFiles {
       throw new CloudError('storage', '凭据写入失败；未确认更新成功。');
     } finally { await handle?.close(); await fs.unlink(temp).catch(() => {}); }
   }
-  async list() {
-    this.invalidCount = 0;
-    if (!await this.guard()) return [];
+  async list(validate = record => record) {
+    if (!await this.guard()) { this.invalidCount = 0; return []; }
     const ids = [], iterator = await fs.opendir(this.resolvedDirectory); let count = 0;
     for await (const entry of iterator) {
       if (++count > 256) throw new CloudError('storage', '账号目录文件过多，请检查同步冲突。');
@@ -78,7 +79,17 @@ class CredentialFiles {
     }
     if (ids.length > 32) throw new CloudError('storage', '账号文件超过 32 个，请检查同步冲突。');
     const result = [];
-    for (const id of ids.sort()) { try { const record = await this.read(id); if (record) result.push(record); } catch (error) { if (!(error instanceof CloudError)) throw error; this.invalidCount++; } }
+    let invalid = 0;
+    for (const id of ids.sort()) {
+      try {
+        const record = await this.read(id);
+        if (record) result.push(validate(record, id));
+      } catch (error) {
+        if (!(error instanceof CloudError)) throw error;
+        invalid++;
+      }
+    }
+    this.invalidCount = invalid;
     return result;
   }
   async remove(id) {

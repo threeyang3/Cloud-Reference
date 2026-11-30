@@ -11,16 +11,29 @@ function responseOk(raw){
 function itemOf(raw,accountId){
   if(raw&&raw.errno!==undefined&&raw.errno!==0)responseOk(raw);
   if(!raw||typeof raw!=='object'||![0,1,false,true].includes(raw.isdir))fail('protocol','网盘条目结构无效。');
-  if(raw.errno!==undefined&&raw.errno!==0)responseOk(raw);
   const path=pathOf(raw.path),r=reference({provider:'baidu',accountId,fileId:decimalId(raw.fs_id??raw.fsid),kind:raw.isdir===1||raw.isdir===true?'folder':'file',path,name:raw.server_filename||raw.filename||path.split('/').pop()});
   return {...r,size:Number.isSafeInteger(raw.size)&&raw.size>=0?raw.size:null,
     modifiedAt:Number.isSafeInteger(raw.server_mtime)&&raw.server_mtime>=0&&raw.server_mtime<8640000000000?new Date(raw.server_mtime*1000).toISOString():null,
     revision:text(raw.md5,128)?raw.md5:null};
 }
+function pageOffset(offset = 0, step = 1) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > 1000000 || offset % step !== 0) {
+    fail('invalid', '分页参数无效。');
+  }
+  return offset;
+}
+function searchKeyword(value) {
+  const query = typeof value === 'string' ? value.trim() : '';
+  if (!text(query, 200) || [...query].length > 30) fail('invalid', '请输入不超过 30 个字符的关键词。');
+  return query;
+}
 class BaiduProvider{
   constructor(transport,credentials){this.transport=transport;this.credentials=credentials;}
   async raw(path,params,accessToken,signal,body){const u=new URL(path,'https://pan.baidu.com');u.search=new URLSearchParams({...params,access_token:accessToken}).toString();return responseOk(await this.transport.json(u,{signal,method:body===undefined?'GET':'POST',body}));}
-  request(accountId,path,params,signal,body){return this.credentials.use(accountId,t=>this.raw(path,params,t,signal,body),signal);}
+  request(accountId, path, params, signal, body) {
+    return this.credentials.use(accountId, (token, accountSignal) =>
+      this.raw(path, params, token, accountSignal ?? signal, body), signal);
+  }
   async verify(accessToken,signal){
     const user=await this.raw('/rest/2.0/xpan/nas',{method:'uinfo'},accessToken,signal),accountId=decimalId(user.uk);
     const root=await this.raw('/rest/2.0/xpan/file',{method:'list',dir:'/',start:'0',limit:'1'},accessToken,signal);
@@ -37,7 +50,8 @@ class BaiduProvider{
     return current;
   }
   async list(folder,{offset=0,signal}={}){
-    folder=reference(folder);if(folder.kind!=='folder'||!Number.isSafeInteger(offset)||offset<0||offset>1000000)fail('invalid','目录或分页参数无效。');
+    folder=reference(folder);if(folder.kind!=='folder')fail('invalid','资源不是目录。');
+    pageOffset(offset);
     const limit=50,raw=await this.request(folder.accountId,'/rest/2.0/xpan/file',{method:'list',dir:folder.path,start:String(offset),limit:String(limit),order:'name',desc:'0'},signal);
     if(!Array.isArray(raw.list)||raw.list.length>limit)fail('protocol','目录分页响应无效。');
     const seen=new Set(),items=raw.list.map(v=>itemOf(v,folder.accountId)).filter(item=>{
@@ -48,11 +62,9 @@ class BaiduProvider{
   }
   async search(folder, query, {offset = 0, signal} = {}) {
     folder = reference(folder);
-    query = typeof query === 'string' ? query.trim() : '';
-    if (folder.kind !== 'folder' || !text(query, 200) || [...query].length > 30 ||
-        !Number.isSafeInteger(offset) || offset < 0 || offset > 1000000 || offset % 50) {
-      fail('invalid', '请输入不超过 30 个字符的关键词，并检查分页参数。');
-    }
+    if (folder.kind !== 'folder') fail('invalid', '资源不是目录。');
+    query = searchKeyword(query);
+    pageOffset(offset, 50);
     // Official FileService.Search: server-side filename search, not AI search.
     // Failure never falls back to recursively listing folders.
     const raw = await this.request(folder.accountId, '/rest/2.0/xpan/file', {
@@ -73,4 +85,4 @@ class BaiduProvider{
       scopeFiltered: items.length !== raw.list.length};
   }
 }
-module.exports={BaiduProvider,responseOk,itemOf};
+module.exports={BaiduProvider,responseOk,itemOf,pageOffset,searchKeyword};

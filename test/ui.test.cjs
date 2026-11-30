@@ -70,17 +70,19 @@ test('closing authorization during verification never enables saving a late resu
 
 test('targeted reauthorization discards a different account and retains the selected storage mode', async () => {
   const installs = [];
+  const invalidated = [];
   let verifiedAccountId = '2';
   const plugin = {app: {}, modals: new Set(),
     provider: {verify: async () => ({accountId: verifiedAccountId, label: 'Fixture'})},
     credentials: {install: async (identity, _pair, _profile, persistent) => installs.push([identity.accountId, persistent])},
-    service: {cache: {clear() {}}}};
+    service: {invalidateAccount: id => invalidated.push(id)}};
   const pair = {accessToken: 'a', refreshToken: 'r', expiresAt: null};
   const modal = new AuthModal(plugin, {account: {accountId: '1', label: 'Fixture', persistent: true}});
   modal.open();
   await modal.obtain(async () => pair);
   assert.equal(modal.save.disabled, true);
   assert.equal(modal.candidate, null);
+  assert.deepEqual(invalidated, []);
   assert.match(modal.status.textContent, /其他账号/);
   verifiedAccountId = '1';
   await modal.obtain(async () => pair);
@@ -88,6 +90,7 @@ test('targeted reauthorization discards a different account and retains the sele
   modal.save.handlers.click[0]();
   await tick();
   assert.deepEqual(installs, [['1', true]]);
+  assert.deepEqual(invalidated, ['1']);
   assert.equal(plugin.modals.size, 0);
 });
 
@@ -111,6 +114,32 @@ function settingsFixture() {
   return {tab, plugin, calls, container: tab.containerEl};
 }
 
+test('settings invalidates only the successfully removed account', async () => {
+  const {tab, plugin, container} = settingsFixture();
+  plugin.modals = new Set();
+  const selected = '9223372036854775807';
+  let ids = ['123', selected];
+  plugin.credentials.accountDetails = async () => ids.map(accountId =>
+    ({accountId, label: 'Fixture', status: 'connected'}));
+  const invalidated = [];
+  plugin.service.invalidateAccount = id => invalidated.push(id);
+  plugin.credentials.remove = async () => { throw Error('fixture write failure'); };
+  tab.display(); await tick();
+  descendants(container).filter(node => node.textContent === '移除凭据')[1].handlers.click[0]();
+  await tick();
+  const [modal] = plugin.modals;
+  const confirm = findText(modal.contentEl, '确认移除');
+  confirm.handlers.click[0](); await tick();
+  assert.deepEqual(invalidated, []);
+  assert.equal(plugin.modals.size, 1);
+  plugin.credentials.remove = async id => { ids = ids.filter(item => item !== id); };
+  confirm.handlers.click[0](); await tick();
+  assert.deepEqual(ids, ['123']);
+  assert.deepEqual(invalidated, [selected]);
+  assert.equal(plugin.modals.size, 0);
+  tab.hide();
+});
+
 test('settings reads authorization locally and verifies root access only when asked', async () => {
   const {tab, calls, container} = settingsFixture();
   tab.display();
@@ -123,6 +152,26 @@ test('settings reads authorization locally and verifies root access only when as
   await tick();
   assert.deepEqual(calls, ['verify']);
   assert.ok(findText(container, '连接正常'));
+  tab.hide();
+});
+
+test('settings verification passes the active account lifetime to the provider', async () => {
+  const {tab, plugin, container} = settingsFixture();
+  const account = new AbortController();
+  let active;
+  plugin.credentials.use = async (_id, check, view) => {
+    assert.notEqual(view, account.signal);
+    return check('fixture', account.signal);
+  };
+  plugin.provider.verify = async (_token, signal) => {
+    active = signal;
+    return {accountId: '1'};
+  };
+  tab.display();
+  await tick();
+  findText(container, '验证连接').handlers.click[0]();
+  await tick();
+  assert.equal(active, account.signal);
   tab.hide();
 });
 
@@ -166,4 +215,279 @@ test('settings displays a missing opener and changes its rule only after saving 
   assert.equal(plugin.settings.openers.pdf, 'web');
   assert.ok(findText(container, '已保存规则。'));
   tab.hide();
+});
+
+function preferenceControl(container, key) {
+  return descendants(container).find(node => node.attrs.id === 'cr-pref-' + key);
+}
+
+function changeChoice(select, value) {
+  select.value = value;
+  return select.handlers.change[0]();
+}
+
+test('settings preserves account identity for duplicate labels and recovers an unavailable preference', async () => {
+  const {tab, plugin, container, calls} = settingsFixture();
+  const accounts = ['123', '9223372036854775807'].map(accountId =>
+    ({accountId, label: 'Fixture', persistent: false, status: 'connected'}));
+  plugin.credentials.accountDetails = async () => accounts;
+  tab.display();
+  await tick();
+  let select = preferenceControl(container, 'defaultAccountId');
+  assert.deepEqual(select.children.map(option => option.value), ['', ...accounts.map(account => account.accountId)]);
+  assert.notEqual(select.children[1].textContent, select.children[2].textContent);
+  await changeChoice(select, accounts[1].accountId);
+  assert.equal(calls[0].defaultAccountId, '9223372036854775807');
+  accounts.pop();
+  findText(container, '刷新状态').handlers.click[0]();
+  await tick();
+  select = preferenceControl(container, 'defaultAccountId');
+  assert.equal(select.value, '9223372036854775807');
+  assert.equal(select.children.at(-1).disabled, true);
+  await changeChoice(select, '');
+  assert.equal(plugin.settings.defaultAccountId, null);
+  tab.hide();
+});
+
+test('settings restores a failed preference and serializes other choices with a pending write', async () => {
+  const {tab, plugin, container} = settingsFixture();
+  let rejectFirst;
+  const writes = [];
+  plugin.saveData = data => {
+    writes.push(data);
+    if (writes.length === 1) return new Promise((_resolve, reject) => { rejectFirst = reject; });
+  };
+  tab.display();
+  const search = preferenceControl(container, 'searchMode');
+  const file = preferenceControl(container, 'fileOpenMode');
+  const searchSave = changeChoice(search, 'enter');
+  const fileSave = changeChoice(file, 'web');
+  await tick();
+  assert.equal(writes.length, 1);
+  assert.equal(search.parent.attrs['aria-busy'], 'true');
+  assert.ok(!search.disabled);
+  rejectFirst(Error('fixture write failure'));
+  await Promise.all([searchSave, fileSave]);
+  assert.equal(search.value, 'auto');
+  assert.equal(search.parent.attrs['aria-busy'], 'false');
+  assert.equal(writes[1].searchMode, undefined);
+  assert.equal(plugin.settings.fileOpenMode, 'web');
+  tab.hide();
+});
+
+test('settings keeps simultaneous rule deletions and reopens with the final persisted preferences', async () => {
+  const {tab, plugin, container} = settingsFixture();
+  Object.assign(plugin.settings.openers, {txt: 'web', pdf: 'web'});
+  let finishWrite;
+  const writes = [];
+  plugin.saveData = data => {
+    writes.push(data);
+    if (writes.length === 1) return new Promise(resolve => { finishWrite = resolve; });
+  };
+  tab.display();
+  for (const node of descendants(container).filter(node => node.textContent === '删除')) node.handlers.click[0]();
+  await tick();
+  const saving = changeChoice(preferenceControl(container, 'folderOpenMode'), 'browse');
+  tab.hide();
+  tab.display();
+  finishWrite();
+  await saving;
+  await tick();
+  assert.deepEqual(Object.keys(writes[0].openers), ['txt']);
+  assert.deepEqual(Object.keys(writes[1].openers), []);
+  assert.equal(writes[2].folderOpenMode, 'browse');
+  assert.equal(preferenceControl(container, 'folderOpenMode').value, 'browse');
+  tab.hide();
+});
+
+test('settings explains a synced native opener preference on a platform without native support', async () => {
+  const {tab, plugin, container} = settingsFixture();
+  plugin.supportsBaiduClient = () => false;
+  plugin.settings.fileOpenMode = 'baidu-client';
+  tab.display();
+  const file = preferenceControl(container, 'fileOpenMode');
+  const folder = preferenceControl(container, 'folderOpenMode');
+  assert.equal(file.value, 'baidu-client');
+  assert.equal(file.children.find(child => child.value === 'baidu-client').disabled, true);
+  assert.deepEqual(folder.children.map(child => child.value), ['auto', 'browse', 'web']);
+  await changeChoice(file, 'auto');
+  assert.equal(plugin.settings.fileOpenMode, 'auto');
+  tab.hide();
+});
+
+test('account list refresh waits for an account preference queued behind an unrelated write', async () => {
+  const {tab, plugin, container} = settingsFixture();
+  plugin.credentials.accountDetails = async () =>
+    ['123', '456'].map(accountId => ({accountId, label: 'Fixture', status: 'connected'}));
+  const pending = [];
+  plugin.saveData = () => new Promise(resolve => pending.push(resolve));
+  tab.display();
+  await tick();
+  const search = changeChoice(preferenceControl(container, 'searchMode'), 'enter');
+  findText(container, '刷新状态').handlers.click[0]();
+  await tick();
+  const account = changeChoice(preferenceControl(container, 'defaultAccountId'), '456');
+  pending.shift()();
+  await search;
+  await tick();
+  pending.shift()();
+  await account;
+  await tick();
+  assert.equal(preferenceControl(container, 'defaultAccountId').value, '456');
+  assert.equal(plugin.settings.defaultAccountId, '456');
+  tab.hide();
+});
+
+test('a rejected save never rolls back a later choice on the same keyboard-accessible control', async () => {
+  const {tab, plugin, container} = settingsFixture();
+  const pending = [];
+  plugin.saveData = () => new Promise((resolve, reject) => pending.push({resolve, reject}));
+  tab.display();
+  const folder = preferenceControl(container, 'folderOpenMode');
+  const first = changeChoice(folder, 'web');
+  const last = changeChoice(folder, 'browse');
+  await tick();
+  pending.shift().reject(Error('fixture temporary failure'));
+  await first;
+  await tick();
+  assert.equal(folder.value, 'browse');
+  pending.shift().resolve();
+  await last;
+  assert.equal(folder.value, plugin.settings.folderOpenMode);
+  assert.equal(folder.parent.attrs['aria-busy'], 'false');
+  assert.ok(descendants(container).some(node => node.tag === 'label' && node.attrs.for === folder.attrs.id));
+  assert.ok(descendants(container).some(node => node.attrs.id === folder.attrs['aria-describedby']));
+  tab.hide();
+});
+
+test('completing a rule save leaves a newer draft in the form intact', async () => {
+  const {tab, plugin, container} = settingsFixture();
+  let finish;
+  plugin.saveData = () => new Promise(resolve => { finish = resolve; });
+  tab.display();
+  const form = descendants(container).find(node => node.tag === 'form');
+  const extension = descendants(form).find(node => node.tag === 'input');
+  extension.value = 'pdf';
+  const saving = form.handlers.submit[0]({preventDefault() {}});
+  await tick();
+  extension.value = 'txt';
+  extension.handlers.input[0]();
+  finish();
+  await saving;
+  assert.ok(Object.hasOwn(plugin.settings.openers, 'pdf'));
+  assert.equal(extension.value, 'txt');
+  tab.hide();
+});
+
+test('refreshing diagnostics exposes cache hit, coalescing and current queue counts without requesting the cloud', async () => {
+  const {tab, plugin, container, calls} = settingsFixture();
+  let hits = 0;
+  plugin.diagnostics = () => ({network: {requests: 6, active: 2, queued: 1}, visibleNames: {queued: 8},
+    metadata: {entries: 48, hits, merged: 11, pending: 3}});
+  tab.display();
+  hits = 22;
+  findText(container, '刷新计数').handlers.click[0]();
+  await tick();
+  for (const [label, value] of [['缓存命中', '22'], ['合并查询', '11'], ['正在查询元数据', '3'], ['等待网络请求', '1']]) {
+    assert.equal(findText(container, label).parent.children[1].textContent, value);
+  }
+  assert.equal(calls.length, 0);
+  tab.hide();
+});
+
+test('cache policy applies to the service only after saving, and clearing stored entries leaves active queries alone', async () => {
+  const {tab, plugin, container} = settingsFixture();
+  const actions = [];
+  let entries = 8;
+  plugin.diagnostics = () => ({
+    network: {requests: 9}, metadata: {entries, pending: 2, merged: 3, hits: 4}, visibleNames: {queued: 0}
+  });
+  plugin.service.cache = {clearStored() { actions.push('clearStored'); entries = 0; }};
+  plugin.service.setMetadataCacheMode = mode => { actions.push(mode); entries = 0; };
+  plugin.saveData = async () => { throw Error('fixture unavailable'); };
+  tab.display();
+  const cache = preferenceControl(container, 'metadataCacheMode');
+  assert.deepEqual(cache.children.map(option => option.value), ['standard', 'short', 'off']);
+  assert.equal(cache.value, 'standard');
+  await changeChoice(cache, 'off');
+  assert.deepEqual(actions, []);
+  assert.equal(cache.value, 'standard');
+  plugin.saveData = async () => {};
+  await changeChoice(cache, 'short');
+  assert.equal(plugin.settings.metadataCacheMode, 'short');
+  assert.deepEqual(actions, ['short']);
+  const metric = label => findText(container, label).parent.children[1].textContent;
+  assert.equal(metric('已缓存条目'), '0');
+  entries = 6;
+  findText(container, '清空已缓存条目').handlers.click[0]();
+  await tick();
+  assert.deepEqual(actions, ['short', 'clearStored']);
+  assert.equal(metric('已缓存条目'), '0');
+  assert.equal(metric('正在查询元数据'), '2');
+  assert.equal(metric('缓存命中'), '4');
+  tab.hide();
+});
+
+test('opening a picker honors explicit folder, then available preferred account, then first account', async () => {
+  const {plugin, p} = fixture(); p.close();
+  plugin.credentials.accounts = async () => [{accountId: '123', label: 'A'}, {accountId: '456', label: 'B'}];
+  plugin.settings = {defaultAccountId: '456'};
+  for (const [start, preferred, expected] of [[undefined, '456', '456'], [root, '456', '123'], [undefined, '789', '123']]) {
+    plugin.settings.defaultAccountId = preferred;
+    const picker = new Picker(plugin, {folder: start}, () => {});
+    await picker.render(); assert.equal(picker.folder.accountId, expected); picker.close();
+  }
+});
+
+test('manual search waits for Enter and an IME confirmation does not dispatch a partial keyword', async t => {
+  const {plugin, p} = fixture();
+  t.mock.timers.enable({apis: ['setTimeout']});
+  plugin.settings = {searchMode: 'enter'};
+  const searched = [];
+  plugin.service.search = async (folder, query) => { searched.push(query); return {folder, items: [file], nextOffset: null}; };
+  await p.render();
+  const send = (type, event = {}) => p.query.handlers[type].forEach(handler => handler(event));
+  send('compositionstart'); p.query.value = 'zhong'; send('input');
+  t.mock.timers.tick(500); send('keydown', {key: 'Enter', isComposing: true});
+  p.query.value = '中文'; send('compositionend'); send('input');
+  t.mock.timers.tick(500); await tick(); assert.deepEqual(searched, []);
+  send('keydown', {key: 'Enter', preventDefault() {}}); await tick();
+  assert.deepEqual(searched, ['中文']); p.close();
+});
+
+test('automatic search debounces the final composition and Back restores the originating results page', async t => {
+  const {plugin, p} = fixture();
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const folder = {...root, fileId: '18', path: '/folder', name: 'folder'};
+  const searches = [];
+  plugin.service.search = async (f, q, {offset}) => { searches.push([q, offset]); return {folder: f, items: [folder], nextOffset: null}; };
+  await p.render();
+  p.query.handlers.compositionstart[0](); p.query.value = 'zi'; p.query.handlers.input[0]();
+  t.mock.timers.tick(900); await tick(); assert.equal(searches.length, 0);
+  p.query.value = '资料'; p.query.handlers.compositionend[0](); p.query.handlers.input[0]();
+  t.mock.timers.tick(400); await tick(); assert.deepEqual(searches, [['资料', 0]]);
+  await p.reload(50); await p.enter(folder);
+  p.back.handlers.click[0](); await tick();
+  assert.equal(p.pageOffset, 50); assert.equal(p.query.value, '资料'); assert.equal(p.folder.fileId, '0');
+  assert.deepEqual(searches.at(-1), ['资料', 50]); p.close();
+});
+
+test('filtering out a result invalidates both its queued selection and its keyboard shortcut', async () => {
+  const {p, result} = fixture(); await p.render();
+  const old = p.rowButtons[0];
+  old.handlers.click[0]();
+  p.filter.value = 'folder'; p.renderRows(); await tick();
+  old.handlers.keydown[0]({key: 'Enter', preventDefault() {}});
+  assert.equal(p.selected, null); assert.equal(p.choose.disabled, true); assert.equal(result(), undefined);
+  p.close();
+});
+
+test('finishing the initial directory request leaves keyboard focus where the user moved it', async t => {
+  const {p, plugin} = fixture();
+  let active, complete;
+  t.mock.method(Element.prototype, 'focus', function() { active = this; });
+  plugin.service.browse = folder => new Promise(resolve => { complete = () => resolve({folder, items: [], nextOffset: null}); });
+  const loading = p.render(); await tick(); assert.equal(active, p.query);
+  p.filter.focus(); complete(); await loading;
+  assert.equal(active, p.filter); p.close();
 });

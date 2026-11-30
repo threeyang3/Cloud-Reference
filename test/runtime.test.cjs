@@ -26,3 +26,16 @@ test('invalidating an in-flight cache entry prevents a stale result being cached
   assert.deepEqual(await c.get('x',async()=>({name:'new'})),{name:'new'});release({name:'old'});await rejected;
   assert.deepEqual(await c.get('x',async()=>({name:'unexpected'})),{name:'new'});c.close();
 });
+
+test('metadata invalidation history is bounded and old pages cannot refill a discarded identity', () => {
+  const cache = new MetadataCache({limit: 2}), oldPage = cache.nextSequence();
+  ['a', 'b', 'c'].forEach(key => cache.invalidate(key));
+  assert.equal(cache.invalidated.size, 2);
+  for (const key of ['a', 'b', 'c']) {
+    cache.prime(key, {name: 'stale'}, oldPage);
+    assert.equal(cache.peek(key), undefined);
+  }
+  cache.prime('a', {name: 'restored'});
+  assert.equal(cache.peek('a').name, 'restored');
+  cache.close(); assert.equal(cache.invalidated.size, 0);
+});

@@ -1,5 +1,5 @@
 {
-  "version": "0.2.3",
+  "version": "0.2.4",
   "channel": "release-candidate",
   "gates": [
     {
@@ -20,7 +20,7 @@
     {
       "id": "obsidian-macos",
       "status": "partial",
-      "evidence": "docs/VALIDATION.md#023-本机实测"
+      "evidence": "docs/VALIDATION.md#024-候选版验证"
     },
     {
       "id": "obsidian-windows",

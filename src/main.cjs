@@ -28,13 +28,22 @@ module.exports=class CloudReference extends Plugin{
     try {
     const saved=await this.loadData();
     if(this.closed||this.loadEpoch!==epoch)return;
-    this.settings={dynamicNames:saved?.dynamicNames!==false,openers:Object.create(null)};
+    this.settings = {
+      dynamicNames: saved?.dynamicNames !== false,
+      fileOpenMode: [BAIDU_CLIENT, 'web'].includes(saved?.fileOpenMode) ? saved.fileOpenMode : 'auto',
+      folderOpenMode: [BAIDU_CLIENT, 'web', 'browse'].includes(saved?.folderOpenMode) ? saved.folderOpenMode : 'auto',
+      searchMode: saved?.searchMode === 'enter' ? 'enter' : 'auto',
+      metadataCacheMode: ['short', 'off'].includes(saved?.metadataCacheMode) ? saved.metadataCacheMode : 'standard',
+      defaultAccountId: typeof saved?.defaultAccountId === 'string' && /^[1-9]\d{0,19}$/.test(saved.defaultAccountId) ? saved.defaultAccountId : null,
+      openers: Object.create(null)
+    };
     if(saved?.openers&&typeof saved.openers==='object'&&!Array.isArray(saved.openers))for(const [k,v]of Object.entries(saved.openers).slice(0,64))if(/^[a-z0-9]{1,12}$/.test(k)&&typeof v==='string'&&/^[a-z][a-z0-9-]{0,63}$/.test(v))this.settings.openers[k]=v;
     const base=this.app.vault.adapter.getBasePath?.();if(!base)fail('platform','当前版本仅支持桌面本地 Vault。');
     const pluginDir=this.manifest.dir||`${this.app.vault.configDir}/plugins/${this.manifest.id}`;
     const directory=path.resolve(base,pluginDir,'accounts');if(!directory.startsWith(path.resolve(base)+path.sep))fail('storage','插件目录不在当前 Vault 内。');
     this.transport=new JsonTransport();this.names=new NameScheduler();this.storage=new CredentialFiles(directory,{trustedRoot:base});this.auth=new OpenListAuth(this.transport);
     this.credentials=new Credentials(this.storage,new Map([['openlist',this.auth]]));this.provider=new BaiduProvider(this.transport,this.credentials);this.service=new CloudService(this.provider);
+    this.service.setMetadataCacheMode(this.settings.metadataCacheMode);
     this.api=Object.freeze({version:1,
       capabilities:Object.freeze({providers:Object.freeze(['baidu']),browse:true,serverSearch:true,mediaPreview:false,write:false}),
       listAccounts:()=>this.credentials.accounts(),browse:(ref,options={})=>this.operation(options.signal,signal=>this.service.browse(ref,{...options,signal})),
@@ -79,7 +88,11 @@ module.exports=class CloudReference extends Plugin{
   async open(input, options = {}) {
     const ref = typeof input === 'string' ? parseLink(input) : reference(input);
     const native = this.supportsBaiduClient();
-    if (ref.kind === 'folder' && !options.opener && !native) {
+    const folder = ref.kind === 'folder';
+    const preferred = folder ? this.settings.folderOpenMode : this.settings.fileOpenMode;
+    const platformDefault = native ? BAIDU_CLIENT : folder ? 'browse' : 'web';
+    const fallback = preferred === 'auto' || (preferred === BAIDU_CLIENT && !native) ? platformDefault : preferred;
+    if (folder && !options.opener && fallback === 'browse') {
       return this.browseFolder(ref, {signal: options.signal});
     }
     return this.operation(options.signal, async signal => {
@@ -89,7 +102,6 @@ module.exports=class CloudReference extends Plugin{
       const current = await this.service.resolve(ref, {signal, fresh: true});
       check(signal);
       const ext = current.name.includes('.') ? current.name.split('.').pop().toLowerCase() : '';
-      const fallback = native ? BAIDU_CLIENT : 'web';
       const opener = options.opener || (ref.kind === 'file' && Object.hasOwn(this.settings.openers, ext) ?
         this.settings.openers[ext] : fallback);
       if (opener === BAIDU_CLIENT) {
