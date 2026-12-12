@@ -30,6 +30,12 @@
 
 参照其 `media-resource-handoff/v1`，Work/Series 关系、主要入口和用户确认仍由 MediaCore 维护。[适配器示例](../examples/mediacore-adapter.cjs) 同时返回稳定 ref、Markdown 和候选。
 
-当前 MediaCore 白名单尚未登记 `obsidian://cloud-reference`。因此交接候选使用其已支持的百度网页入口，并保留账号与文件 ID；这是备用导航，不代表已经能通过 MediaCore 完成动态解析。消费者需要显式增加对本插件 API/协议的适配后，才能保存并处理稳定 URI。不要绕过 MediaCore 的链接校验，也不要声称示例已安装。
+通过 `const intake = app.plugins.plugins['media-core']?.resourceIntake` 取得 Media Core 的导入接口。调用前检查对应方法是否存在。
+
+- 用 `await intake.pickCloudResource(target, {signal})` 选择文件或目录。目标 `target` 包含 `type`（`work` 或 `series`）和 `uid`。返回的 `status` 为 `previewed` 时，待确认预览已打开，关联仍需用户保存。`cancelled` 表示已取消。
+- 已有结构化引用时，用 `await intake.openPreview(api.toMediaCoreHandoff(target, refs))` 打开候选预览。
+- 已有 Cloud Reference URI 或完整 Markdown 引用时，支持粘贴引用的构建可用 `await intake.openPreview(text, {file})` 打开预览。`file` 是目标作品或系列的库内文件。
+
+交接候选保留百度网页备用地址、账号 ID、文件 ID、文件或目录类型及路径快照。两个 ID 均为十进制字符串。Media Core 可据此还原引用并调用 `api.open(ref)` 沿用打开偏好，也可在 macOS 上显式指定 `{opener: 'baidu-client'}`。普通 Markdown 中的稳定链接仍由 Cloud Reference 处理。
 
 网盘插件不认识 Work，不直接编辑任何作品文件。MediaCore 卸载时普通 Markdown 引用仍可用；网盘插件卸载时消费者应显示暂不可用并保留已有身份。
